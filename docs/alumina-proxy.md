@@ -28,15 +28,13 @@ behavior**. In the idiomatic deployment the only client is the trusted-at-rest
 application on a fixed golden path, so a correctly-configured, healthy workload
 produces zero deviations. A tripwire firing is therefore a **high-value
 signal**: it is highly unexpected and almost certainly caused by either
-operator misconfiguration or adversarial activity. Every deviation is detected
-and acted on; there is no tolerated rate of bad behavior. The tripwires react
-on the first sign of deviation and are highly accurate. The action taken (notify, block, or the reserved tarpit) is the operator's
-configuration choice; the proxy does not always panic by blocking all egress.
+operator misconfiguration or adversarial activity. Every deviation observable at CONNECT, the initial ClientHello, or an enumerated tripwire is handled according to its rule. A mandatory denial remains a denial regardless of the configured action. The configurable actions are `notify` and `block`; `tarpit` is reserved and rejected at startup. Activity hidden inside an admitted tunnel or using an admitted endpoint's own capabilities is outside this guarantee. The tripwires react
+on the first sign of deviation and are highly accurate.
 Alumina's promise is highly accurate tripwires; the operator decides the
 appropriate action for their context. The all-scope block bar is operator-configurable too — three per-class gate sections
 (`[bad_handshake]`, `[illegal_fqdn]`, `[ja4]`), each defaulting to threshold 1,
-so at the default threshold of 1 the first deviation of a class arms all-scope block, sticky
-until restart. The operator chooses the action AND the bar per class; the gate mechanism itself stays
+so at the default threshold of 1 the first eligible `block`/`all` decision of that class arms the all-scope latch, sticky
+until restart. A `notify` cannot become a Block All merely because its fact counted toward the gate. The operator chooses the action AND the bar per class; the gate mechanism itself stays
 fixed. Raising a threshold is a deliberate operator choice to tolerate a bounded burst,
 never a hidden tolerated rate.
 
@@ -78,15 +76,17 @@ CONNECT headers and ClientHello are parsed incrementally with separate byte limi
 Alumina's own configuration is strict; client input is accepted where variants have a single meaning and rejected where interpretation could differ.
 
 - **Accept:** any hostname case, compared in lowercase; `Content-Length: 0`. Ignore all other headers, including `Host` and `Proxy-Authorization`.
-- **Reject:** a destination port of `0`, a leading-zero or non-numeric port, a port above `65535`, or a `<fqdn>:<port>` pair whose hostname or port does not exactly match one allowlisted entry; nonzero `Content-Length`, any `Transfer-Encoding`, bare LF line endings, and obs-fold.
+- **Reject:** a destination port of `0`, a leading-zero or non-numeric port, a port above `65535`, or a `<fqdn>:<port>` pair whose hostname or port does not exactly match one allowlisted entry; nonzero `Content-Length`, any `Transfer-Encoding`, any line ending other than CRLF (including bare CR and bare LF), and obs-fold.
+- **Head bound and canonical `Content-Length`:** A head may contain at most 16 header fields within the existing 8 KiB bound. If `Content-Length` is present, only the canonical value `0` is accepted; `00` is malformed.
+- **Parse discriminants:** A request line that is not exactly three whitespace-separated tokens is `MalformedRequestLine`; a method other than `CONNECT` is `MethodNotConnect`; an HTTP version other than `HTTP/1.1` is `UnsupportedVersion`; a target that is not authority-form `host:port` — starting with `/`, `*`, or a `scheme://` prefix, or lacking a colon — is `TargetNotAuthorityForm`; and a head exceeding 16 header fields is `TooManyHeaderLines`.
 - **One request per connection:** close after any error response.
 - **Errors:** Policy violations, which indicate misconfiguration or compromise, receive an empty body: `400` malformed request, `403` hostname not allowlisted. Runtime conditions receive a fixed plain-text body stating the reason: `502` no resolved addresses or upstream connection failed, `503` no capacity, `504` setup deadline expired. Client input is never echoed. The response corpus is an acknowledged allowlist-enumeration and cache-state oracle (alumina-redtm SP-008): the `400`/`403` split discriminates allowlist membership from malformed syntax and the `502`/`503`/`504` split discriminates DNS-cache state per allowlisted name; this is a threat-model acknowledgement only, with no behavior change.
 
 ### TLS ClientHello profile
 
-- **Version offer:** Require the `supported_versions` extension with TLS 1.3 (`0x0304`) as its only non-GREASE version. Reject missing extensions, TLS 1.2 fallback offers, and other non-GREASE versions. TLS 1.3-only is a golden-path profile requirement, not a security control: clients must be configured with TLS 1.3 as their minimum version. Require the TLS 1.3 ClientHello `legacy_version` value `0x0303` and the single null legacy compression method. Accept handshake record legacy versions `0x0301` and `0x0303` for the initial ClientHello; these compatibility fields do not enable a TLS 1.2 parsing path. Reject SSLv2 framing and non-handshake records before the initial ClientHello is complete; bound each plaintext record payload to 16 KiB.
-- **Identity and framing:** Require exactly one `server_name` extension containing exactly one hostname entry, matching the approved CONNECT hostname. Validate enclosing lengths, vectors, and extension boundaries; reject duplicate extensions and malformed or ambiguous identity. Well-framed unknown extensions and GREASE values may be skipped by length; do not introduce cipher-suite or ALPN policy.
-- **ECH:** Reject the `encrypted_client_hello` extension, including ECH GREASE, regardless of outer SNI. Golden-path clients must not send ECH. Never strip or rewrite extensions.
+- **Version offer:** Require the `supported_versions` extension with TLS 1.3 (`0x0304`) as its only non-GREASE version. Reject missing extensions, TLS 1.2 fallback offers, and other non-GREASE versions. TLS 1.3-only is a golden-path profile requirement, not a security control: clients must be configured with TLS 1.3 as their minimum version. Require the TLS 1.3 ClientHello `legacy_version` value `0x0303` and the single null legacy compression method. Accept handshake record legacy versions `0x0301` and `0x0303` for the initial ClientHello; these compatibility fields do not enable a TLS 1.2 parsing path. Reject SSLv2 framing and non-handshake records before the initial ClientHello is complete. The first record contains at least the four-byte handshake header. Each plaintext record payload is at most 16 KiB; the declared handshake, including its four-byte header, is also at most 16 KiB. Neither bound replaces the 64 KiB buffered-wire limit. Keep the separate caps: 64 distinct extensions tracked, 32 offered `supported_versions` entries retained, and 64 signature algorithms; an offered `signature_algorithms` list exceeding 64 entries is rejected as a TLS-profile failure, never truncating the JA4 fingerprint input.
+- **Identity and framing:** Require exactly one `server_name` extension containing exactly one entry of type `host_name` (0), matching the approved CONNECT hostname. Compare the name case-insensitively after removing a single trailing dot; reject an empty, IP-literal, or otherwise invalid hostname. Validate enclosing lengths, vectors, and extension boundaries; reject duplicate extensions and malformed or ambiguous identity. Well-framed unknown extensions and GREASE values may be skipped by length; do not introduce cipher-suite or ALPN policy.
+- **ECH:** Reject the `encrypted_client_hello` (`0xfe0d`) extension and the `encrypted_server_name` (`0xffce`) codepoint, including ECH GREASE, regardless of outer SNI; `0xff01` (`renegotiation_info`) is not an ECH signal. Golden-path clients must not send ECH. Never strip or rewrite extensions.
 - **Inspection scope:** Inspect only the initial ClientHello, preserving fragmentation and all buffered bytes. Later handshake messages and encrypted application traffic remain opaque. A second ClientHello following a HelloRetryRequest is not inspected; it adds no capability beyond the accepted domain-fronting limitation. The version check constrains the client's advertised profile; it does not authenticate the upstream server or independently verify the version actually negotiated by the endpoints.
 
 ## Configuration & DNS
@@ -105,7 +105,9 @@ Missing or unreadable configuration, invalid TOML (including duplicate keys or i
 - **Listener:** `listen` is a required string of the form `address:port`, with a numeric IPv4 or bracketed IPv6 address and a port from 1 through 65535. Wildcard addresses are allowed. A bind failure prevents startup.
 - **Names:** Configuration uses lowercase ASCII DNS hostnames, with IDNs supplied in A-label form; CONNECT and SNI hostnames compare case-insensitively. Configuration and CONNECT may normalize a single trailing dot; SNI must satisfy TLS hostname syntax. Compare canonical names and issue absolute DNS queries without search suffixes.
 - **Resolver selection:** Read the validated `resolver` array from the configuration document once at startup (see the resolver-set and DoT amendments below); no platform resolver file is read. The array holds 1 through 5 entries, each a numeric unicast IPv4 or IPv6 address without a zone identifier, optionally carrying a validated `#fqdn` identity (and, for strict-pinned DoT, a `#pin-sha256=<b64>` suffix); the dial port is 53 for a bare-IP entry and 853 for an entry carrying an FQDN. Select the first (primary) entry as the initial resolver. The resolver set is fixed for the process lifetime, but the transport relocates across the declared array under per-resolver degradation with bounded failback to the primary (failover/failback), never beyond the declared entries. Ignore platform search suffixes and resolver tuning options; do not use general OS hostname-resolution APIs, hosts-file lookup, runtime rediscovery, or fallback to an undeclared resolver. The validated configuration is a trusted deployment input.
-- **Resolution:** Alumina implements a bounded DNS stub, not a recursive resolver or client-facing DNS service. Resolve before opening the listener, then refresh independently of requests; requests use cached results without triggering or waiting for lookups. Local DNSSEC validation and DNS over TLS or HTTPS are outside the initial scope.
+
+Each entry has one of three dial forms, selected at startup from the entry grammar, never mixed mid-flight and never silently downgraded: a bare `IP` (plain DNS, port 53; tolerated degraded trust, one stderr startup warning each), `IP#fqdn` (DoT, port 853; CA-chain validation against an empty root store, which fails closed until a trust-anchor intake lands), or `IP#fqdn#pin-sha256=<b64>` (DoT, port 853; strict SPKI pin equality plus FQDN/SAN validation, skipping CA-chain validation). Plain and DoT entries cannot mix in one array — the set is trust-homogeneous (exit 78). Validate the **active** peer on each connect. DoT is TLS 1.3 only; a strict pin requires an SPKI match plus SAN/name and signature verification with no CA-chain validation, and a certificate outside its validity window yields a fact rather than a handshake rejection; an unpinned DoT entry has an empty root store and fails closed. Neither branch downgrades to cleartext. A configured resolver name is validated as a DNS name: each label 1–63 bytes of lowercase ASCII letters, digits, and hyphens, no leading or trailing hyphen, total at most 253 bytes; digit-leading labels are allowed and `*` or non-ASCII/IDN characters are invalid. `resolver` is mandatory (absent → `MissingField`), a count outside 1..=5 → `ResolverCountOutOfRange`, and an invalid address → `InvalidResolver`, all failing with exit 78; the resolver is built last, after the other config checks, so pre-existing invalid-config errors keep their precedence. Resolver operational state lives in three short sub-machines: failover/failback (relocate on the third counted consecutive failure, 900-second grace, three consecutive primary successes to settle, counter reset at arm and on failure), warm DoT reuse (8-second idle boundary, 1-second residual dial floor, one fresh retry on a reused connection's TCP FIN before any response octet), and the post-decision probe sweep (`pr=`, never the serving downgrade `dp=`).
+- **Resolution:** Alumina implements a bounded DNS stub, not a recursive resolver or client-facing DNS service. Resolve before opening the listener, then refresh independently of requests; requests use cached results without triggering or waiting for lookups. Use the declared recursive resolver set over plain TCP or DNS over TLS. Local DNSSEC validation, DNS over HTTPS, and fallback outside the declared set are unsupported.
 - **Startup deadline:** Startup proceeds in fixed order: privilege check, configuration read (allowlist and resolver set), storage initialization, DNS startup window, then listener opening. After local validation and storage initialization, set an absolute monotonic deadline 90 seconds ahead, before the first DNS connection attempt. It cannot be extended or supplemented by a network-readiness phase. Clip each exchange deadline to it, including TCP establishment and response processing. Check the clock before publication; only results fully validated and published strictly before the deadline count.
 - **Startup readiness:** A configured hostname is usable if its current cache has an eligible, non-retired positive binding; all others, including validated negatives and unattempted names, count as unresolved. Open the listener early only when all names are usable, atomically rechecking cache and deadline. Otherwise, at the deadline evaluate the cache once: serve if the unresolved count is at most `startup_unresolved_allowance`, or exit with status 75 (EX_TEMPFAIL) for external restart. On expiry, cancel the outstanding exchange, close its transport, and invalidate obsolete work before background resolution resumes.
 - **Degraded serving:** The allowance applies only at startup; subsequent availability follows the normal cache and DNS incident rules. Consistent with the [runtime surface](#architecture), Alumina exposes no readiness endpoint.
@@ -116,7 +118,7 @@ Missing or unreadable configuration, invalid TOML (including duplicate keys or i
 - **DNS provenance:** Issue only IN-class A/AAAA queries for the exact approved hostname, with recursion desired (RD), the AD bit set and CD clear, and no EDNS/OPT record (DO is never requested), through the selected recursive resolver. Retain the raw response AD bit (AD=0 or AD=1) as an immutable observation bound to each fully validated reply; it is a raw wire assertion of one header bit, retained for a future delegated-DNSSEC admission dimension, and is never current authentication of the resolver or DNS data — plain DNS over TCP is not cryptographic authentication, and an asserted AD bit alone does not prove a root anchor. Retaining the bit still adds no authentication consequence, cache-admission, or minimum capability — the existing first-global `startup_warning` event MAY carry optional current cache-owner reusable negative-lease family-set context of `none`, `a`, `aaaa`, or `both`, and its fields never include raw AD/source/qualification values; an `UNKNOWN` lookup OMITs that context rather than reporting `none` or `false`. This context is not DNSSEC assurance, resolver qualification, or endpoint TLS, and introduces no new warning event, frequency, or enqueues, involves no runtime, profile, or minimum-specification activation, and changes no cap; qualification remains false. Do not perform local recursion, CNAME follow-up queries, or alternate-resolver fallback. Accept direct addresses or a complete CNAME chain rooted at the queried hostname, with at most eight links and no loops. Require one unambiguous target per chain owner; reject conflicting targets and coexistence of CNAME and A/AAAA records at a chain owner. For a positive answer, every candidate must be an IN-class record of the requested type in the answer section, owned by the queried hostname or the terminal name of the rooted chain. All supporting CNAME records must also be in the answer section. Unrelated records and all authority/additional-section addresses must never become candidates. A chain may instead terminate in a validated negative outcome without terminal addresses, as specified below; a chain lacking either terminal addresses or a validated negative outcome is an exchange failure. CNAME targets need not be allowlisted, but every followed CNAME link must land inside an allowlist bailiwick zone — the per-entry union of the allowlist name's self-default zone (the name and its subdomains) and that entry's declared `cname_bailiwick` suffix union, each matched at label boundaries — or the exchange fails with the distinct `BailiwickViolation` outcome rather than silently routing into an attacker zone; they locate an approved name's addresses but never authorize additional CONNECT names. CONNECT and SNI remain the original approved hostname. DNAME records in the answer section are unsupported and cause an exchange failure, even if a synthesized CNAME is present; never implement DNAME substitution.
 - **Service discovery:** HTTPS/SVCB endpoint substitution is unsupported. These records must not change the CONNECT target, destination port, or transport. Clients must use the origin hostname on its allowlisted entry's port as the CONNECT target and supply matching SNI, rather than substitute an alternative endpoint.
 - **Addresses:** As defense-in-depth against resolver or zone misconfiguration, only globally routable unicast destinations are eligible. Compare parsed numeric addresses, never textual forms. IPv4 candidates must not fall within `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, or `240.0.0.0/4`. IPv6 candidates must lie within `2000::/3` and outside `2001::/23`, `2001:db8::/32`, `2002::/16`, and `3fff::/20`. Prefixes that embed or translate IPv4 addresses are ineligible regardless of the embedded address, including IPv4-mapped, IPv4-compatible, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4, and Teredo; Alumina never extracts an embedded IPv4 address to check it. NAT64/DNS64 deployments are outside the golden path. The table is fixed at build time; changing it requires a design revision. The IPv4 exclusion table is deliberately scoped to private, loopback, link-local, benchmark, documentation, and other non-globally-routable space; public special-use ranges — AS112 anycast `192.31.196.0/24`, AMT `192.52.193.0/24`, and direct-delegation AS112 `192.175.48.0/24` — are intentionally not excluded because they are globally routable and can legitimately host internet services, so their absence is not an omission. Validate every A/AAAA candidate before publication and again before each connection attempt.
-- **Cache lifetime:** Each configured name holds one cache entry per record type: its eligible addresses (bindings), one freshness deadline, one retirement deadline, and a generation. The entry TTL is the earliest TTL of any supporting CNAME or address record in the answer (RFC 2181 §5.2), measured from receipt with a monotonic clock; all bindings in an entry share its deadlines. Fresh, stale, and retired are computed from the entry deadlines and the current monotonic time, never stored: only validated DNS outcomes mutate an entry, and timers only drive refresh and notifications. Honor the received TTL without raising it to the minimum refresh interval, except that a TTL of 0 is treated as 1 second, deviating from RFC 1035 so zero-TTL steering services remain usable. A validated positive answer replaces the cached addresses for its record type and establishes new freshness and retirement deadlines. A validated recursive negative answer evicts immediately without stale grace: NXDOMAIN is name-wide for the queried allowlisted hostname, including when its CNAME terminal name is nonexistent; NODATA is specific to the queried record type and must not evict addresses of another type. Apply a validated NXDOMAIN to both record types as though each had received it: evict both entries, update both schedules, and clear both exchange-failure incidents. Neither outcome requires the AA bit. DNS queries and refresh results belong to cache state, not connection generations; obsolete results cannot overwrite newer cache state.
+- **Cache lifetime:** Each configured name holds one cache entry per record type: its eligible addresses (bindings), one freshness deadline, one retirement deadline, and a generation. The entry TTL is the earliest TTL of any supporting CNAME or address record in the answer (RFC 2181 §5.2), measured from receipt with a monotonic clock; all bindings in an entry share its deadlines. Fresh, stale, and retired are computed from the entry deadlines and the current monotonic time, never stored: only validated DNS outcomes mutate an entry, and timers only drive refresh and notifications. Address freshness starts at receipt and uses the earliest supporting TTL, capped at 86400 seconds (the L12 cap; it only ever lowers an honored TTL, never raises one). Honor the received TTL without raising it to the minimum refresh interval, except that a TTL of 0 is treated as 1 second, deviating from RFC 1035 so zero-TTL steering services remain usable — such an entry is fresh for one second, is never served stale, and is due for refresh at the one-second boundary. A validated positive answer replaces the cached addresses for its record type and establishes new freshness and retirement deadlines. A validated recursive negative answer evicts immediately without stale grace: NXDOMAIN is name-wide for the queried allowlisted hostname, including when its CNAME terminal name is nonexistent; NODATA is specific to the queried record type and must not evict addresses of another type. Apply a validated NXDOMAIN to both record types as though each had received it: evict both entries, update both schedules, and clear both exchange-failure incidents. Neither outcome requires the AA bit. DNS queries and refresh results belong to cache state, not connection generations; obsolete results cannot overwrite newer cache state.
 - **Stale retirement:** After TTL expiry, a binding is retained for a fixed 72-hour (259200-second) stale-retention lifetime, matching the RFC 8767 maximum stale timer, but it may authorize new upstream connections only within a separate stale-serving window of 3600 seconds (1 hour) after TTL expiry: retention bounds how long a binding is kept, while the stale-serving window bounds how long it may serve new connections, and the two are independent. The entry's absolute retirement deadline is receipt time plus the entry TTL plus 259200 seconds. Exchange failures, including timeouts, SERVFAIL, and malformed responses, retain bindings only within this lifetime; failures, scheduling delays, client requests, and successful TCP connections never extend the deadline. Missing, replaced, evicted, or retired bindings cannot authorize a new upstream connection, and a binding past its stale-serving window cannot authorize one either. Check retirement and the stale-serving window directly before every upstream connection attempt, even if timer processing is delayed. A positive answer for one record type cannot renew bindings of another type. Retirement does not change the peer or lifecycle of an established tunnel, stop background retries, remove the configured hostname, or terminate the process; a later validated positive answer restores authorization automatically. Stale use and per-type retirement are reported only through DNS incident summaries.
 - **Refresh scheduling:** After a positive answer with cacheable bindings, schedule the next normal refresh for its record type at receipt time plus `min(900 seconds, max(5 seconds, entry TTL))`. These fixed lower and upper bounds govern refresh scheduling, not DNS freshness: a 30-second TTL schedules refresh after 30 seconds; a shorter TTL expires before the normal refresh becomes due, and any intervening authorization uses the stale-serving window. Track due work in a fixed table with one due time per name and record type and no separate query queue; superseding work overwrites the due time, so at most one query per name and record type is pending. Each record type maintains independent due times and retry state; an outcome for one type must not alter the other's state except for name-wide NXDOMAIN. Due entries share the single DNS transport and may wait behind other exchanges. Scan the table in fixed rotating round-robin order so repeated failures cannot monopolize transport access. Start at most one query per name and record type per second. These intervals establish due times, not guaranteed query start times under contention. Client requests cannot accelerate refresh or retries.
 - **Negative refresh scheduling:** A validated negative answer with an authority SOA schedules the next normal refresh using `min(900 seconds, max(30 seconds, min(SOA TTL, SOA.MINIMUM)))`, measured from receipt. NXDOMAIN applies this due time to both record types and supersedes older work; NODATA applies it only to the queried type. Negative TTL controls retry scheduling, never positive authorization: its expiry cannot restore evicted bindings. A validated NXDOMAIN without an SOA schedules both record types with the bounded retry backoff instead. These are fixed profile rules, not configuration options.
@@ -141,9 +143,204 @@ For negative classification, an authority SOA, when present, must be exactly one
 
 An empty answer section alone is not NODATA. A referral does not become a negative answer merely because it has no addresses. Valid NXDOMAIN or NODATA after a CNAME chain is a complete negative outcome, not an incomplete positive answer. Neither negative outcome authorizes addresses for the CNAME target as a separate CONNECT hostname. Do not fall back to another transport, resolver, record type, or endpoint-discovery mechanism to reinterpret an unsupported response.
 
+## Keyed configuration schema
+
+
+### Keyed allowlist tables
+
+The sole allowlist mapping is the set of `[allowed_fqdn."<fqdn>:<port>"]` table keys: each configured
+domain is defined exactly once, with its per-FQDN controls co-located in the same table. This
+eliminates the index-alignment error class and the second mapping; no attacker-controlled
+name table is introduced. The exact schema is:
+
+```
+# Document top-level keys
+listen = "<address>:<port>"                 # required; address:port, numeric IPv4 or bracketed IPv6, port 1..65535
+resolver = ["<ip>", ...]                    # required; 1..5 entries, plain TCP 53 or DoT 853, trust-homogeneous
+startup_unresolved_allowance = <int>        # required; integer 0..(tables-1)
+recursive_dnssec_policy = "root_validating_no_stale"   # optional; required by the two strong assurance tokens
+
+[any_illegal]
+connect_parse        = { action = "notify" | "block", scope = "connection" | "all" }
+host_not_allowlisted = { action = "notify" | "block", scope = "connection" | "all" }
+tls_profile          = { action = "notify" | "block", scope = "connection" | "all" }
+ech                  = { action = "notify" | "block", scope = "connection" | "all" }
+
+[bad_handshake]   # optional; absent -> defaults threshold = 1, window_secs = 900
+threshold   = 1    # integer >= 1; bad_handshake facts (ConnectParse/TlsProfile/Ech) that arm all-scope block
+window_secs = 900  # integer >= 1; whole-second window within which the facts must arrive
+
+[illegal_fqdn]    # optional; absent -> defaults threshold = 1, window_secs = 900
+threshold   = 1    # integer >= 1; HostNotAllowlisted facts that arm all-scope block
+window_secs = 900  # integer >= 1; whole-second window within which the facts must arrive
+
+# An [early_data] gate section is NOT part of this schema: it is rejected at load
+# with exit 78 (invalid configuration). Its all-scope block action is unreachable by
+# construction (early_data block scope is connection only; §F-02 close), so a copied
+# schema that includes one fails boot by design — do not include it.
+
+[ja4]             # optional; absent -> defaults threshold = 1, window_secs = 900
+threshold   = 1    # integer >= 1; Ja4Change Block-All facts that arm all-scope block
+window_secs = 900  # integer >= 1; whole-second window within which the facts must arrive
+
+[allowed_fqdn."<fqdn>:<port>"]
+early_data = { action = "notify" | "block", scope = "connection" | "fqdn" | "all" } | "ignore"
+ja4        = { action = "notify" | "block", scope = "connection" | "fqdn" | "all" } | "ignore"
+dns_assurance = "resolver_trusted" | "resolver_authenticated" | "delegated_dnssec"
+```
+
+Document placement — required vs optional (absent vs defaulted are distinct): only the three
+gate sections supply defaults when absent; a missing required key is invalid configuration.
+
+| Placement | Required | Optional |
+| --- | --- | --- |
+| Document | `listen`, `resolver`, `startup_unresolved_allowance`, `[any_illegal]`, 1–32 keyed allowlist tables | `recursive_dnssec_policy`; the three gate sections |
+| Allowlist entry | `early_data`, `ja4`, `dns_assurance` | `cname_bailiwick` |
+
+Only `[bad_handshake]`, `[illegal_fqdn]`, and `[ja4]` supply defaults when absent:
+`threshold = 1`, `window_secs = 900`. When present, both positive-integer fields are
+required; an `[early_data]` gate is invalid configuration, not ignored. `domain` is not a
+scope spelling.
+
+Action/scope legality (per control — not every scope is valid with every action; a scope
+outside the enumerated set for its surface is invalid configuration rather than a silent
+override):
+
+| Control | `notify` scopes | `block` scopes | Bare `"ignore"` |
+| --- | --- | --- | --- |
+| Four `[any_illegal]` keys | `connection`, `all` | `connection`, `all` | No |
+| Per-entry `early_data` | `connection`, `fqdn`, `all` | `connection` only | Yes |
+| Per-entry `ja4` | `connection`, `fqdn`, `all` | `connection`, `fqdn`, `all` | Yes |
+
+- The allowlist is the set of `[allowed_fqdn."..."]` table keys, 1 through 32 tables; empty
+  or more than 32 is invalid configuration (exit 78). Each key is a literal `<fqdn>:<port>`
+  spelling (a bare FQDN key is invalid configuration). Existing FQDN/port validation rules
+  carry over unchanged: lowercase ASCII DNS hostname, canonical decimal port 1 through
+  65535, no leading zero, IP-literal-shaped entry invalid. Table keys are unique after
+  normalization (lowercase FQDN + canonical port); a duplicate-after-normalization is
+  invalid configuration (exit 78).
+- Ordinals are 0-based: 0 through 31 are assigned to the `[allowed_fqdn."..."]` tables in
+  ascending table-key order, not document order (the TOML parser iterates tables in sorted
+  key order), and `Config::allowlist_position` returns `Some(0)` for the first table; the
+  ordinal numbering carried in logs matches that same 0-based numbering. The allowlist and
+  its controls are built from the same table, so enforcement pairing is unaffected by the
+  ordering.
+- Every `[allowed_fqdn."..."]` table contains the mandatory `early_data`, `ja4` and
+  `dns_assurance` keys and an optional `cname_bailiwick` key; every other key remains invalid
+  configuration (exit 78).
+  Each per-FQDN control is an inline `{ action, scope }` table or the bare `"ignore"`
+  shorthand; missing `early_data`/`ja4` or an unknown key is invalid configuration (exit 78);
+  no defaults are supplied, consistent with the all-keys-mandatory doctrine. The `early_data`
+  key names the existing per-domain control (rp2e §Action catalog and attribution early upstream data); the `ja4` key names the
+  JA4 change-selecting control (T4).
+- Per-FQDN `action` is `notify` or `block`; `tarpit` is a reserved keyword for a future
+  action, rejected with an explicit reserved-keyword diagnostic (exit 78), never accepted as
+  an implemented runtime action. Per-FQDN `scope` is `connection`, `fqdn`, or `all` with
+  unchanged semantics (rp2e §Block and Notify semantics). The bare `"ignore"` shorthand is
+  the explicit per-FQDN opt-out: no action, no notification; the JA4 baseline is still recorded and
+  the change signal is suppressed.
+- `[any_illegal]` is mandatory with exactly the four keys `connect_parse`,
+  `host_not_allowlisted`, `tls_profile`, `ech`, each an inline `{ action, scope }` table;
+  `action` is `notify`|`block` (tarpit reserved, `ignore` invalid), `scope` is
+  `connection`|`all` (`fqdn`/`domain` invalid, exit 78); an absent group or a missing/unknown
+  key is invalid configuration (rp2e §Configuration surface (implemented; exact schema) preserved).
+- The three gate sections `[bad_handshake]`, `[illegal_fqdn]`, and `[ja4]` are
+  optional; when a section is present it carries exactly the two keys `threshold`
+  and `window_secs`, each an integer >= 1; a missing, unknown, or out-of-range key is invalid
+  configuration (exit 78); when absent the section's defaults `threshold = 1` and
+  `window_secs = 900` apply. Each class's gate counts only that class's facts: `bad_handshake`
+  counts every `AnyIllegal` fact with cause `ConnectParse`/`TlsProfile`/`Ech`; `illegal_fqdn`
+  counts every `AnyIllegal` fact with cause `HostNotAllowlisted`; `ja4` counts
+  `Ja4Change` facts only when their raw effect is `Block`/`all`. The gate is per-class (one
+  counter per class), never per-scope/per-domain. At the
+  default threshold of 1 the first eligible `block`/`all` decision of that class arms the all-scope latch, sticky until
+  restart; raising a threshold is the operator's deliberate choice to tolerate a bounded
+  burst (§Design philosophy — the exit gate). These sections are the ONE deliberate exception to
+  the no-defaults doctrine.
+- An `[early_data]` per-class gate section is rejected at config load with exit 78
+  (EX_CONFIG) and a diagnostic naming the section: its all-scope block action is unreachable
+  by construction, because the only legal `block` scope for `early_data` is `connection`
+  (§F-02 close). Accepting the section as an inert knob would be a silent no-op, so existing
+  configurations that carry it fail boot by design. The per-connection early-data control and
+  the per-FQDN `early_data = { action, scope }` keys remain configurable and functional; only
+  this section's all-scope gate bar is removed.
+- The `ja4` control is mandatory on every allowlist entry. SP-002's early-data `block` scope
+  restriction stands — this amendment does not supersede it: per-FQDN `early_data` block scope
+  remains `connection` only (§F-02 close), `Block { All }` for early data stays forbidden, and
+  `ja4` per-FQDN scope is uniformly `connection`|`fqdn`|`all`. The upstream-sourced
+  process-wide-latch concern is resolved structurally, because no all-scope early-data block or
+  gate section is configurable.
+- All keys are mandatory with no defaults and no environment or command-line override;
+  unknown keys or tables fail startup with exit 78 (EX_CONFIG) exactly as today — except the
+  three optional gate sections, which carry the defaults `threshold = 1` /
+  `window_secs = 900` (§Keyed configuration schema). Configuration validation timing and
+  procedure are unchanged.
+
+### Document bound
+
+`CONFIG_DOC_LIMIT` is 16384 bytes. The configuration clause (§Configuration & DNS)
+states a single TOML document of at most 16 KiB (16384 bytes), including comments
+and whitespace, with 1 through 32 `[allowed_fqdn."..."]` tables and a required `listen` key.
+Boot-time read only; zero runtime/heap impact; no runtime-surface expansion. The capacity
+clause (rp2e §Configuration surface (implemented; exact schema)) is amended to the new bound: the keyed full-schema 32-entry worst case
+is re-measured with the exact document serializer the parser reads (pinned by parser-real
+assertions in `src/config/mod.rs`) and must fit under 16 KiB. Neither a further cap expansion,
+an alias, a silent compact migration, nor a change to the legal literal set is implied.
+
+### Startup-final record shape
+
+The startup result is two record shapes, not one. Unresolved names are never embedded in the
+summary record:
+
+```
+level=info kind=startup_name secs=<n> ordinal=<0..31> name="<full fqdn>" outcome=<negative|no_eligible|failed|not_attempted>[ reason="<token>"]
+level=info kind=startup_final secs=<n> status="<full|degraded|failure|terminated>" allowance=<n> usable=<n> unresolved=<n> exchanges=<n> failed=<n> not_attempted=<n> dropped=<n> names_dropped=<n>
+```
+
+- Exactly one `startup_name` record is attempted per unresolved name, in ascending allowlist
+  ordinal order, before the summary. `name` is the full validated unresolved FQDN, at most
+  253 bytes, and is never truncated or elided; `ordinal` is the same 0-based allowlist
+  ordinal carried elsewhere in logs; `reason` appears only for the `failed` and
+  `not_attempted` outcomes. Resolved names are never emitted.
+- The summary embeds no names, so its field set is fixed and it fits its slot for any counter
+  values, including `u64::MAX`. It is attempted last, so the aggregate readiness outcome is
+  recorded even when every per-name record was dropped.
+- A per-name attempt that cannot be enqueued — full queue or encode overflow — is dropped
+  whole and increments the shared whole-record drop counter exactly once. `names_dropped`
+  reports how many of those failures were per-name attempts: it is a subset of the summary's
+  cumulative `dropped`, and the two are never summed. Counting, never truncation, remains the
+  only overflow response.
+
+Recorded worst-case encoded lengths, including the terminal newline framing, for the widest
+legal configuration (32 keyed FQDNs at the 253-byte maximum with `u64::MAX` counters) against
+the fixed 2048-byte slot:
+
+| Record kind | Worst case | Headroom |
+| --- | --- | --- |
+| `startup_name` | 380 B | 1668 B |
+| `startup_final` | 325 B | 1723 B |
+| `startup_warning` | 369 B | 1679 B |
+| `reject` | 406 B | 1642 B |
+| `early_activity` | 405 B | 1643 B |
+| `exchange_failed` | 341 B | 1707 B |
+| `fatal` | 360 B | 1688 B |
+| `shutdown_final` | 103 B | 1945 B |
+| `capacity_high` / `capacity_low` | 127 B / 125 B | 1921 B / 1923 B |
+| `queue_high` / `queue_low` | 124 B / 122 B | 1924 B / 1926 B |
+| `resolver_probe` | 1857 B | 191 B |
+| `monitor_summary` | 792 B | 1256 B |
+| `monitor_domain` | 1870 B | 178 B |
+| `monitor_capture` | 1237 B | 811 B |
+
+Both startup records fit with wide margins, so the encoded-entry requirement at §Verification requirements is met
+by measurement for every valid configuration. `monitor_domain` is now the tightest record in
+the vocabulary at 178 B of headroom against the 2048-byte slot, with `resolver_probe` next at
+191 B; any future addition to any monitor-family record shape must re-measure against the
+2048-byte slot before it is accepted.
+
 ## Deployment boundary
 
-Alumina is responsible for the egress it provides. VPC isolation mechanisms and prevention of alternative egress paths are outside its scope. Deployment supplies raw TCP connectivity and access to the platform-provided DNS resolver.
+Alumina is responsible for the egress it provides. VPC isolation mechanisms and prevention of alternative egress paths are outside its scope. Deployment supplies raw TCP connectivity and access to the configured DNS resolver.
 
 ### Typical deployment pattern
 
@@ -155,7 +352,7 @@ Cloud-hosted server / integration HTTPS client
 -> Approved third-party endpoint: TCP <fqdn>:<port> (the allowlisted entry's port)
 
 Application -> Direct or alternate third-party HTTPS path: denied
-Alumina    -> Selected recursive resolver: TCP 53
+Alumina    -> Selected recursive resolver: TCP 53 or TLS/TCP 853
 ```
 
 Deployment default-denies application egress except to Alumina and explicitly required platform or internal dependencies. These exceptions must not provide an alternate HTTPS path. Apply confinement across all routes and address families, restrict proxy ingress to the intended workloads, and prevent the application from changing proxy or network controls. Proxy configuration alone is not confinement. Alumina unavailability must not enable direct fallback. Alumina's egress path must not apply NAT64, and its selected resolver must not synthesize DNS64 AAAA records.
@@ -168,7 +365,7 @@ DNS readiness does not prove reachability. If required, an operator-owned check 
 
 ### DNS deployment assumptions
 
-**DNS trust:** Alumina relies on the platform-provided recursive resolver for correct name-to-address bindings. Deployment must protect the resolver, its configuration, and communication between Alumina and the resolver from modification or impersonation by compromised applications. Resolver responses must still pass all parsing, provenance, cache-lifetime, and destination-address checks.
+**DNS trust:** Alumina relies on the configured recursive resolver for correct name-to-address bindings. A platform resolver is a possible configured resolver, not an implicit source. Deployment must protect the resolver, its configuration, and communication between Alumina and the resolver from modification or impersonation by compromised applications. Resolver responses must still pass all parsing, provenance, cache-lifetime, and destination-address checks.
 
 **Third-party DNS compatibility:** Operators control the deployment but need not control approved third parties' DNS. Allowlisting accepts the DNS-directed infrastructure behind each approved hostname, including CDN and hosting-provider endpoints; CNAME validation does not establish exclusive third-party control or server authenticity. The golden path requires the selected recursive resolver to return complete direct or bounded-CNAME positive/negative answers for the actual allowlist. Qualify those responses before deployment and test vendor DNS changes. An incomplete or unsupported runtime response follows bounded stale retention, retries, and incident notifications; broader discovery requirements require an explicit design revision or a more capable proxy, not automatic compatibility fallback.
 
@@ -285,7 +482,7 @@ The first-iteration target is 1-10 Gbps aggregate relayed payload throughput acr
 - **Logging:** Verify queue and encoded-entry boundaries, escaped text, whole-record drops and accounting, threshold transitions, and one enqueue attempt per rejection. Verify that the per-name unresolved-name records and the final startup summary result fit the encoded-entry limit for valid configurations, including framing, with each unresolved name emitted exactly once at its full untruncated length and the summary's dropped-name count accounting for per-name records that could not be enqueued. Exercise partial writes, backpressure, and a stalled sink; enforce the sink work budget while tunnel I/O, DNS, and deadlines continue. Formatting and delivery must remain allocation-free.
 - **Startup readiness:** Verify a missing allowance fails configuration validation, integer/type/range validation, zero requiring all hostnames to be usable, and every valid allowlist requiring at least one usable hostname. An empty allowlist must fail configuration validation before DNS queries or listener creation. Exercise all-ready early startup, exact-allowance degraded startup at the deadline, allowance-exceeded exit with status 75, configuration failure with status 78, not-yet-attempted names, NXDOMAIN counted against the allowance, eviction before readiness, and independent A/AAAA outcomes. Check responses immediately before, at, and after the 90-second deadline, delayed timer delivery, DNS TCP establishment inside the exchange budget, cancellation and obsolete-work isolation, and no extension from progress or retries. Verify degraded-result diagnostics, serving-mode incident/window handover, `502` for unavailable names, automatic background recovery, and no active reachability probes. Verify that failures across multiple names and record types produce exactly one startup warning enqueue attempt, while preserving independent incident state and latest reasons. Confirm that serving begins without replaying suppressed warnings and that subsequent new incidents receive normal per-type warnings. Runtime loss of a binding must not reapply the startup allowance or enable permissive fallback.
 - **Deployment confinement:** Demonstrate successful approved third-party calls through the private proxy endpoint and rejection of unapproved CONNECT hostnames. From the application runtime, verify direct connections to approved and unapproved third-party addresses are denied, including IPv4, IPv6 where available, alternate HTTPS ports, UDP/QUIC, private routes, provider-managed paths, and alternate proxies or relays. Exercise clients that ignore proxy settings, proxy-bypass configuration, and proxy unavailability; none may obtain direct egress. Confirm the workload cannot alter proxy or confinement controls, unauthorized sources cannot reach the listener, and clients retain upstream certificate verification. Repeat these checks when networking, client libraries, or permitted dependencies change; this is deployment verification, not a property Alumina can establish internally.
-- **Initial deployment:** Demonstrate TCP DNS resolution and end-to-end CONNECT ingress on the selected Cloud Run worker-pool deployment. Qualify complete direct, CNAME, and negative recursive responses for the intended third-party allowlist against the selected platform resolver, including original CONNECT/SNI preservation. Measure network startup delays against the fixed 90-second DNS budget; verify the chosen allowance and operator-controlled restart policy without automatic timeout extensions. Demonstrate an operator-owned CONNECT plus authenticated TLS check through Alumina for deployment reachability assurance. Compatibility failure requires an explicit deployment or design revision, never automatic protocol or resolver fallback; add bounded follow-up queries only through an explicit revision justified by observed necessary compatibility gaps.
+- **Initial deployment:** Demonstrate TCP DNS resolution and end-to-end CONNECT ingress on the selected Cloud Run worker-pool deployment. Qualify complete direct, CNAME, and negative recursive responses for the intended third-party allowlist against the configured resolver, including original CONNECT/SNI preservation. Measure network startup delays against the fixed 90-second DNS budget; verify the chosen allowance and operator-controlled restart policy without automatic timeout extensions. Demonstrate an operator-owned CONNECT plus authenticated TLS check through Alumina for deployment reachability assurance. Compatibility failure requires an explicit deployment or design revision, never automatic protocol or resolver fallback; add bounded follow-up queries only through an explicit revision justified by observed necessary compatibility gaps.
 - **Runtime surface and deployment prerequisites:** Verify that startup fails as root, with nonempty effective, permitted, or ambient capability sets, or without `no_new_privs`. Verify that the running process has exactly one listening socket and no other inbound interface. Verify that SIGTERM performs bounded shutdown and that catchable administrative signals cannot reload configuration or change policy. Verify that the image contains only the specified files.
 - **Performance:** Measure aggregate forwarded payload bytes once, not once on read and again on write. Benchmark 1-10 Gbps bursts where CPU and network capacity permit, and report burst duration, concurrency, payload sizes, CPU utilization, queueing, and sustained throughput separately. Include slow-peer backpressure and verify DNS and deadline progress under load. These targets and deployment behaviors are unverified until measured.
 
@@ -317,31 +514,26 @@ Tarpit is `Connection`-scope, post-gate, byte-preserving time-only pacing/backpr
 
 ### Configuration surface (implemented; exact schema)
 
-The implemented configuration surface is the per-control schema (T2/T3): the `[any_illegal]` table carries exactly the four unattributable controls, and each `[allowed_fqdn."<fqdn>:<port>"]` table carries its per-FQDN `early_data` and `ja4` controls. No attacker-controlled name table and no second mapping are introduced. The exact schema is:
+The implemented configuration surface is the per-control schema (T2/T3). The sole authoritative
+grammar — top-level keys, `[any_illegal]`, the three optional gate sections, the keyed
+`[allowed_fqdn."..."]` tables, required/optional placement, action/scope legality, and the
+16 KiB document bound — lives at [§Keyed configuration schema](#keyed-configuration-schema); this
+subsection is a summary pointer to that one schema.
 
-```
-[any_illegal]
-connect_parse        = { action = "notify" | "block", scope = "connection" | "all" }
-host_not_allowlisted = { action = "notify" | "block", scope = "connection" | "all" }
-tls_profile          = { action = "notify" | "block", scope = "connection" | "all" }
-ech                  = { action = "notify" | "block", scope = "connection" | "all" }
-
-[allowed_fqdn."<fqdn>:<port>"]
-early_data = { action = "notify" | "block", scope = "connection" | "fqdn" | "all" } | "ignore"
-ja4        = { action = "notify" | "block", scope = "connection" | "fqdn" | "all" } | "ignore"
-dns_assurance = "resolver_trusted" | "resolver_authenticated" | "delegated_dnssec"
-```
-
-- `[any_illegal]` has exactly the four mandatory keys `connect_parse`, `host_not_allowlisted`, `tls_profile`, `ech`, each an inline `{ action, scope }` table; a missing or unknown key is invalid configuration (exit 78). `action` is `notify` or `block`; `tarpit` is the reserved deferred keyword rejected with its explicit reserved-keyword diagnostic (exit 78), and `ignore` is invalid on the `any_illegal` surface — the suspicious class is always observable, so there is no silent denial. `scope` is `connection` or `all` only; a per-FQDN scope literal (`fqdn`/`domain`) is invalid configuration (exit 78) because an unattributable violation cannot mark a configured domain.
-- `[allowed_fqdn."<fqdn>:<port>"]` carries the mandatory `early_data`, `ja4` and `dns_assurance` keys (plus the optional `cname_bailiwick`, unchanged); a missing or unknown key is invalid configuration (exit 78). Each per-FQDN control is either an inline `{ action, scope }` table (`action` `notify`|`block`, `tarpit` reserved → exit 78; `scope` `connection`|`fqdn`|`all`) or the bare `"ignore"` shorthand — the explicit per-FQDN opt-out: no action, no notification; the JA4 baseline is still recorded and the change signal is suppressed.
-- The action vocabulary is `notify` | `block` (T3). `notify` is the renamed `flare_only`: a notification and aggregation context only — it never authorizes forwarding, never delays baseline denial, and never widens scope; implicit Notify for an applied Block inherits that Block's scope. `block` is a scoped Block with the §Block and Notify semantics above. `tarpit` is reserved for a future action and is not configurable.
-- **Breaking change:** the pre-per-control grammar is removed. The old `[any_illegal] scope = "..."` single-key form, the positional `[actions]` `kind`/`scope` arrays, and the `flare_only` literal are gone; a document using them fails startup with exit 78. The old `flare_only`/`connection` semantics are reproduced by `action = "notify", scope = "connection"`. The `ja4` control is new and mandatory on every allowlist entry.
-- Every control key is mandatory with no defaults and no environment or command-line override; unknown keys or tables fail startup with exit 78 (EX_CONFIG) exactly as before. Configuration validation timing and procedure are unchanged.
-- Capacity: the enforcement group counts toward the 16 KiB document bound (CONFIG_DOC_LIMIT, §Keyed configuration schema). Measured with the exact document serializer the parser reads (pinned by parser-real assertions in `src/config/mod.rs`), the 32-entry × 100-byte `<fqdn>:<port>` worst case with the full per-control group — including the mandatory per-entry `dns_assurance` key — fits under 16 KiB in both the `block`/`connection` and `notify`/`connection` spellings, with and without a realistic `IP#fqdn`/pinned resolver entry (`compact_32_names_with_group_fit_16kib`, `notify_32_hundred_byte_names_fit_and_parse`, `compact_32_hundred_byte_names_with_ip_fqdn_resolver_fit_16kib`, `compact_32_hundred_byte_names_with_pinned_resolver_fit_16kib`). Each total is serialization- and layout-dependent; neither a cap expansion, an alias, a silent compact migration, nor a change to the legal literal set is implied.
+- `notify` is the renamed `flare_only`: a notification and aggregation context only — it never
+  authorizes forwarding, never delays baseline denial, and never widens scope; implicit Notify
+  for an applied Block inherits that Block's scope. `block` is a scoped Block with the §Block and
+  Notify semantics. `tarpit` is reserved for a future action and is not configurable (exit 78).
+- Every control key is mandatory with no defaults and no environment or command-line override;
+  unknown keys or tables fail startup with exit 78 (EX_CONFIG). The only defaults are the three
+  optional gate sections (§Keyed configuration schema). Configuration validation timing and
+  procedure are unchanged.
+- The enforcement group counts toward the 16 KiB document bound (`CONFIG_DOC_LIMIT`,
+  §Keyed configuration schema), measured with the exact document serializer the parser reads.
 
 ### Monitoring
 
-Additional LOG KIND(s) on the existing stdout sink — and only that sink — report per-domain action events and correlated per-ordinal and global aggregates. They follow the existing bounded, best-effort, allocation-free logging contract: whole-record drop and count on overflow, saturating counters with an overflow flag, and fold-before-close/reuse. The monitor family is split into an always-emitted, authoritative `kind=monitor` summary and best-effort `monitor_domain` / `monitor_capture` detail batches. The summary carries a fixed core — 13 globals, 10 scalars, 19 `c<i>` counters, 4 `unk<i>` counters, and the `dx=` loss bitset — and is enqueued reserved (commit-point) at every report cadence, so the aggregate readiness outcome is always recorded even when every detail batch is dropped. The detail batches are best-effort: `monitor_domain` packs the 32 domain blocks into 3 batches (~11/11/10 blocks) and `monitor_capture` packs the 64 capture details into 3 batches (~22/22/20 details), each batch ≤ 2048 B with `part=<n>/<total>`, emitted only when the underlying data is nonzero. Detail loss never blocks the summary: `report_drops` counts each dropped `monitor_domain` batch once per batch; `capture_drops` counts capture-detail loss with mixed units — once per detail at capture time (a later detection relation on an already-captured connection is suppressed, or a detail is evicted when the 64-detail window is full) and once per batch when a `monitor_capture` batch is dropped at report time (up to 22 details lost in one counted batch) — the per-batch/per-detail unit mixing is intentional and documented; both are saturating counters with overflow flags in the summary's fixed core. Correlated connection detail is captured as the first detection relation per connection (actual slot index + generation + fact/effect together; an effect can never appear without its fact); a later detection relation on the same connection folds into the correlated per-ordinal and global aggregates only, never into the bounded detail, and is counted as correlated-detail loss — there is no full history. An accepted monitoring summary enqueue consumes its bounded detail window, so a later summary never repeats the same relations as fresh; a refused summary retains the bounded detail and counts the refusal as honest loss. A forced final summary refused at shutdown is likewise counted as loss but cannot be observed after the process exits, so a shutdown report is never guaranteed lossless. An early-upstream-data outcome with no effect (operational Unknown) is observable only through that bounded correlated detail, never as a permanent exact aggregate total. No new sink, endpoint, control, or metrics interface is added; a Flare for Block or Tarpit events is implicit and coalesced at the existing report cadence, never one record per packet.
+Additional LOG KIND(s) on the existing stdout sink — and only that sink — report per-domain action events and correlated per-ordinal and global aggregates. They follow the existing bounded, best-effort, allocation-free logging contract: whole-record drop and count on overflow, saturating counters with an overflow flag, and fold-before-close/reuse. The monitor family is split into an always-emitted, authoritative `kind=monitor` summary and best-effort `monitor_domain` / `monitor_capture` detail batches. The summary carries a fixed core — 13 globals, 10 scalars, 19 `c<i>` counters, 4 `unk<i>` counters, and the `dx=` loss bitset — and is enqueued reserved (commit-point) at every report cadence, so the aggregate readiness outcome is attempted as a reserved summary at each report cadence — bounded reservation does not guarantee delivery — even when every detail batch is dropped. The detail batches are best-effort: `monitor_domain` packs the 32 domain blocks into 3 batches (~11/11/10 blocks) and `monitor_capture` packs the 64 capture details into 3 batches (~22/22/20 details), each batch ≤ 2048 B with `part=<n>/<total>`, emitted only when the underlying data is nonzero. Detail loss never blocks the summary: `report_drops` counts each dropped `monitor_domain` batch once per batch; `capture_drops` counts capture-detail loss with mixed units — once per detail at capture time (a later detection relation on an already-captured connection is suppressed, or a detail is evicted when the 64-detail window is full) and once per batch when a `monitor_capture` batch is dropped at report time (up to 22 details lost in one counted batch) — the per-batch/per-detail unit mixing is intentional and documented; both are saturating counters with overflow flags in the summary's fixed core. Correlated connection detail is captured as the first detection relation per connection (actual slot index + generation + fact/effect together; an effect can never appear without its fact); a later detection relation on the same connection folds into the correlated per-ordinal and global aggregates only, never into the bounded detail, and is counted as correlated-detail loss — there is no full history. An accepted monitoring summary enqueue consumes its bounded detail window, so a later summary never repeats the same relations as fresh; a refused summary retains the bounded detail and counts the refusal as honest loss. A forced final summary refused at shutdown is likewise counted as loss but cannot be observed after the process exits, so a shutdown report is never guaranteed lossless. An early-upstream-data outcome with no effect (operational Unknown) is observable only through that bounded correlated detail, never as a permanent exact aggregate total. No new sink, endpoint, control, or metrics interface is added; a Flare for Block or Tarpit events is implicit and coalesced at the existing report cadence, never one record per packet.
 
 ### Planned fixed control storage (design estimate, not measured)
 
@@ -458,7 +650,7 @@ Spec §TLS ClientHello profile bounds each plaintext record payload to 16 KiB (�
 
 #### Vec 36 — Split CONNECT error discriminants and remove the `NotHttp` catch-all
 
-Spec §CONNECT request govern the CONNECT Accept/Reject surface. This increment replaces the coarse parse-failure classification with exact, finite discriminants: a request line that is not exactly three whitespace-separated tokens is `MalformedRequestLine`; a method other than `CONNECT` is `MethodNotConnect`; an HTTP version other than `HTTP/1.1` is `UnsupportedVersion`; and a target that is not authority-form `host:port` — starting with `/`, `*`, or a `scheme://` prefix (e.g. `windows(3)://`), or lacking a colon — is `TargetNotAuthorityForm` (`src/inspection/connect.rs::parse_request_line`, `src/inspection/connect.rs::split_authority`). The coarse `NotHttp` variant is removed from both `ConnectError` and `ConnectHeadReason` (`src/inspection/connect.rs::ConnectError`, `src/inspection/connect.rs::ConnectHeadReason`); `ConnectHeadReason::COUNT` is now 13 (`git:5486a6f43a3e5656b3238f3c0ed2d068d0653225:src/connect.rs#L148`) and `AnyIllegalCause::KIND_COUNT` is 18 (`git:5486a6f43a3e5656b3238f3c0ed2d068d0653225:src/enforcement/policy.rs#L21`). The monitoring grammar's fixed kind labels follow (`c13`, `a13`; `git:5486a6f43a3e5656b3238f3c0ed2d068d0653225:src/log.rs#L1850`, `git:5486a6f43a3e5656b3238f3c0ed2d068d0653225:src/log.rs#L1937`). The eliminated `NotHttp` row is deliberately not re-added: every prior `NotHttp` rejection is now attributable to exactly one of the new discriminants, so the coarser catch-all carried no additional information.
+Spec §CONNECT request govern the CONNECT Accept/Reject surface. This increment replaces the coarse parse-failure classification with exact, finite discriminants: a request line that is not exactly three whitespace-separated tokens is `MalformedRequestLine`; a method other than `CONNECT` is `MethodNotConnect`; an HTTP version other than `HTTP/1.1` is `UnsupportedVersion`; and a target that is not authority-form `host:port` — starting with `/`, `*`, or a `scheme://` prefix (e.g. `windows(3)://`), or lacking a colon — is `TargetNotAuthorityForm` (`src/inspection/connect.rs::parse_request_line`, `src/inspection/connect.rs::split_authority`). The coarse `NotHttp` catch-all is split into these exact, finite discriminants; the monitoring grammar's fixed kind labels follow the current counts (see Vec 35).
 
 ## Hardening: CONNECT header-line count bound, passive resolver degraded signaling, widened refresh band
 
@@ -517,10 +709,6 @@ Spec §Configuration & DNS govern the configuration document and its mandatory k
 
 `run_boot(config_path)` takes a single argument; `BootReport.nameserver` is removed and the primary resolver is read from the validated config (`report.config.resolver_set().primary()`, `src/boot/mod.rs`; `src/main.rs` prints and consumes it from the config, no `RESOLVER_PATH`). The startup order clause §Configuration & DNS ("configuration and resolver reads") is satisfied by one config read carrying both allowlist and resolver set. The image clause §Typical deployment pattern ("its configuration file, and the platform resolver configuration") becomes: the production image holds the statically linked binary and its configuration file (validated allowlist + resolver set) and nothing else. The read-once clause §Architecture is met by reading `config.toml` once; no resolver-specific file read remains.
 
-#### 4 KiB document preflight (measured, not assumed)
-
-The "A compact configuration with 32 entries of 100 ASCII bytes each" bound at §Configuration & DNS was re-measured with the new key using the parser-real assertions in `src/config/mod.rs`. The tightest 32 × 100-byte compact form (`[any_illegal]` + `[actions]`, `full_group_document`) previously measured 4061 B; adding the mandatory one-entry `resolver = ["1.1.1.1"]` (23 B including newline) yields **4084 B**, which fits the 4096 B limit — asserted in `compact_32_hundred_byte_names_measured_total_is_4084` (`git:b5d53ef847e21ef004696744cf29e3b35a53c85b:src/config.rs#L1204-L1211`). Honest bounds with the 5-resolver maximum: a 2-entry resolver (4095 B) still fits; a 3-, 4-, or 5-entry resolver (4106/4117/4128 B) with 32 × 100-byte names **exceeds** the documented limit and is not configurable in that tightest form — the max-count 5-entry form needs shorter allowlist names. No cap expansion is made: the 4096 B document limit is unchanged, and the 5-resolver maximum trades full name-length headroom against the new surface — names short enough to leave sufficient headroom can still declare all five resolvers. The 4 KiB fit preflight therefore **passes** for the compact one-entry form this stage ships.
-
 #### Multi-resolver failover and failback (Vec 18)
 
 Spec §Configuration & DNS (peer assertion) and §Initial resource profile (DNS TCP transport resource row) govern this stage's incremental surface; no other clause changes. The transport owns a per-resolver `ResolverDegradation` and an `ActiveResolver` index that travels with the configured set length, so an out-of-range active index is unrepresentable (`ActiveResolver`, `src/dns/transport.rs::ActiveResolver`; `degradations: [ResolverDegradation; MAX_RESOLVERS]`, `src/dns/transport.rs::StartupDns::degradations`). The set is installed from the validated config at window begin (`begin_window`, `src/dns/transport.rs::StartupDns::begin_window`; `resolve_window`, `src/dns/transport.rs::StartupDns::resolve_window`), and the pre-window state is a guarded single-resolver (`resolvers: None`) so boot and loopback injection behave identically to the Stage-1 single-resolver surface.
@@ -546,10 +734,6 @@ Spec §Configuration & DNS govern the configuration document and resolver select
 - **Startup warning.** Every IP-only resolver entry emits one stderr startup warning — `BootReport::ip_only_resolvers()` (`src/boot/mod.rs::BootReport::ip_only_resolvers`) printed from `src/main.rs::print_resolver_warnings` — so a degraded-trust bare-IP deployment is operator-visible immediately.
 - **Config diagnostics.** `ConfigError::InvalidResolver`'s diagnostic text now names the `IP#fqdn` form; a malformed FQDN fails the same discriminant with the established exit 78 (EX_CONFIG) and precedence (`build_resolver_set` runs last in `from_table`, so earlier invalid-config errors keep their order).
 
-#### 4 KiB document preflight (re-measured, V37 form)
-
-The 4 KiB document bound at §Configuration & DNS was re-measured for the V37 golden path with parser-real assertions in `src/config/mod.rs`. The golden-path example shape — a 3-entry allowlist and a 5-resolver `IP#fqdn` array — serializes to **437 B**, pinned by `resolver_ip_fqdn_example_fits_4kib` (`git:b5d53ef847e21ef004696744cf29e3b35a53c85b:src/config.rs#L1439`, asserts `len == 437` and `<= 4096` and that it parses). The honest-bounds language of the `alumina-hrdn4` clause still holds in the tightest 32 × 100-byte compact form (`full_group_document`): the bare-IP one-entry form remains 4084 B, and a single realistic `IP#fqdn` entry (18-character `cloudflare-dns.com`) measures **4103 B** — over the limit — pinned by `compact_32_hundred_byte_names_with_ip_fqdn_resolver_measured_total_is_4103` (`git:b5d53ef847e21ef004696744cf29e3b35a53c85b:src/config.rs#L1217`). A one-entry `IP#fqdn` with an FQDN of 11 characters or fewer still fits (e.g. `dns.google`, 10 characters, keeps 4095 B). So, as the hrdn4 clause documented, the max-count/max-name compact form trades name-length headroom against this surface and needs shorter allowlist names (or shorter FQDNs) to hold `IP#fqdn` entries; no cap expansion is made.
-
 ## DoT transport (V1) and strict SPKI pinning (V5), Package 2 of the DoT chain
 
 
@@ -557,13 +741,7 @@ The 4 KiB document bound at §Configuration & DNS was re-measured for the V37 go
 
 #### Directory — three resolver trust forms, per-entry dial port
 
-Spec §Configuration & DNS and the hrdn4/V37 amendments own the validated `resolver` array. Package 2 gives each 1..=5 entry one of three dial forms selected at startup by entry grammar (never mixed mid-flight, never silently downgraded):
-
-| Resolver entry | Dial | Trust on the handshake |
-| --- | --- | --- |
-| `IP` | plain DNS, port 53 | none (tolerated degraded trust; one startup warning each) |
-| `IP#fqdn` | DoT, port 853 | CA-chain validation (empty root store — see the caveat below) |
-| `IP#fqdn#pin-sha256=<b64>` | DoT, port 853 | strict SPKI pin equality **and** FQDN/SAN validation |
+Spec §Configuration & DNS and the hrdn4/V37 amendments own the validated `resolver` array. The three resolver dial forms — a bare `IP` on plain TCP 53, an `IP#fqdn` on DoT 853 validated against an empty root store, and an `IP#fqdn#pin-sha256=<b64>` on DoT 853 with strict SPKI pin equality plus FQDN/SAN validation — are consolidated at §Configuration & DNS (resolver selection), which is the governing description of the entry grammar and the three dial forms, selected at startup by entry grammar (never mixed mid-flight, never silently downgraded).
 
 `Nameserver::port()` (`src/dns/resolver.rs::Nameserver::port`) returns 853 whenever the entry carries an FQDN and 53 for a bare-IP entry; the per-entry port drives the dial address the transport registers (`src/dns/transport.rs::StartupDns::repoint_to_active`). A DoT entry that fails its handshake is settled as one counted connect failure — there is **no** silent plain-DNS fallback and a TLS identity failure never downgrades the connection to cleartext. The startup window, retry schedule, failover/failback, and 1-conn/1-query doctrine are unchanged.
 
@@ -590,7 +768,7 @@ Hermetic loopback tests (`src/dns/transport/dot_tests.rs`) drive a rustls `Serve
 
 ### Serving-from-stale level bit
 
-The `alumina-rp2e` monitoring vocabulary governs the enforcement monitor record. This increment adds a single latched level bit: `Monitor::serving_stale` (`src/enforcement/monitor.rs`), set by `note_serving_stale` (set + dirty) and cleared by `note_serving_fresh` (clear, deliberately no dirty to avoid log-volume regression), with the `serving_stale()` accessor. The shared serving owner notes the bit at peer admission (`note_peer_freshness`, `src/runtime/reactor.rs`) from the cache entry state that granted the peer (Stale → set, Fresh → clear, Empty/Retired → no-op), before the slot borrow. The monitor grammar emits the zero-suppressed `ss=` key after the `rd=` block and before the `bv=` block (`src/log/encoding.rs`), only when latched (never `ss=0`), at +5 bytes when set; the all-saturated record with `ss=1` stays inside the 8192-byte slot. The bit is observability-only: serving behavior is byte-identical, with zero new allocations, zero new log surfaces, and no runtime-surface expansion.
+The `alumina-rp2e` monitoring vocabulary governs the enforcement monitor record. This increment adds a single latched level bit: `Monitor::serving_stale` (`src/enforcement/monitor.rs`), set by `note_serving_stale` (set + dirty) and cleared by `note_serving_fresh` (clear, deliberately no dirty to avoid log-volume regression), with the `serving_stale()` accessor. The shared serving owner notes the bit at peer admission (`note_peer_freshness`, `src/runtime/reactor.rs`) from the cache entry state that granted the peer (Stale → set, Fresh → clear, Empty/Retired → no-op), before the slot borrow. The monitor grammar emits the zero-suppressed `ss=` key after the `rd=` block and before the `bv=` block (`src/log/encoding.rs`), only when latched (never `ss=0`), at +5 bytes when set; the all-saturated record with `ss=1` stays inside the 2048-byte slot. The bit is observability-only: serving behavior is byte-identical, with zero new allocations, zero new log surfaces, and no runtime-surface expansion.
 
 ## Hardening: failback consecutive-success hysteresis
 
@@ -639,7 +817,7 @@ The startup deadline clause (§Configuration & DNS) governs the 90-second absolu
 
 #### Post-window probe record and verdict vocabulary
 
-The startup diagnostics clause (§Configuration & DNS) governs startup warning and final-result records. This increment adds a separate `resolver_probe` record (`Kind::ResolverProbe`, `src/log/mod.rs`), emitted **once** after the sweep completes — separate from `startup_final` because that record is emitted at the readiness decision, before the post-window probe verdicts exist. The record carries one inline segment per resolver: index, address (with FQDN/pin presence), verdict (`ok` / `failed` / `not_probed`), and the failure reason when failed. It is encoded through the same allocation-free, bounded `encode_record_final` path into a fixed 8 KiB slot; on overflow the whole record is dropped and counted, like every other record.
+The startup diagnostics clause (§Configuration & DNS) governs startup warning and final-result records. This increment adds a separate `resolver_probe` record (`Kind::ResolverProbe`, `src/log/mod.rs`), emitted **once** after the sweep completes — separate from `startup_final` because that record is emitted at the readiness decision, before the post-window probe verdicts exist. The record carries one inline segment per resolver: index, address (with FQDN/pin presence), verdict (`ok` / `failed` / `not_probed`), and the failure reason when failed. It is encoded through the same allocation-free, bounded `encode_record_final` path into a fixed 2048-byte slot; on overflow the whole record is dropped and counted, like every other record.
 
 #### Sweep semantics (probe state machine)
 
@@ -737,174 +915,6 @@ The per-ordinal JA4 change signal (JA4 amendment, the `d<j>j` counter) gains a c
 
 The post-window probe sweep clause (§Sweep semantics (probe state machine)) governs the startup probe sweep. This amendment refreshes the exchange-deadline citation at §Sweep semantics (probe state machine) from the stale 2-second value to the 5-second value, aligning §Sweep semantics (probe state machine) with the alumina-5sx 5-second deadline (single constant `EXCHANGE_DEADLINE_SECS`, `src/dns/transport.rs`); no other text on the line changes.
 
-## Keyed configuration schema
-
-
-### Keyed allowlist tables
-
-The `allowlist` array and the positional `[actions]` kind/scope arrays are removed. The sole
-allowlist mapping is the set of `[allowed_fqdn."<fqdn>:<port>"]` table keys: each configured
-domain is defined exactly once, with its per-FQDN controls co-located in the same table. This
-eliminates the index-alignment error class and the second mapping; no attacker-controlled
-name table is introduced. The exact schema is:
-
-```
-[any_illegal]
-connect_parse        = { action = "notify" | "block", scope = "connection" | "all" }
-host_not_allowlisted = { action = "notify" | "block", scope = "connection" | "all" }
-tls_profile          = { action = "notify" | "block", scope = "connection" | "all" }
-ech                  = { action = "notify" | "block", scope = "connection" | "all" }
-
-[bad_handshake]   # optional; absent -> defaults threshold = 1, window_secs = 900
-threshold   = 1    # integer >= 1; bad_handshake facts (ConnectParse/TlsProfile/Ech) that arm all-scope block
-window_secs = 900  # integer >= 1; whole-second window within which the facts must arrive
-
-[illegal_fqdn]    # optional; absent -> defaults threshold = 1, window_secs = 900
-threshold   = 1    # integer >= 1; HostNotAllowlisted facts that arm all-scope block
-window_secs = 900  # integer >= 1; whole-second window within which the facts must arrive
-
-# An [early_data] gate section is NOT part of this schema: it is rejected at load
-# with exit 78 (invalid configuration). Its all-scope block action is unreachable by
-# construction (early_data block scope is connection only; §F-02 close), so a copied
-# schema that includes one fails boot by design — do not include it.
-
-[ja4]             # optional; absent -> defaults threshold = 1, window_secs = 900
-threshold   = 1    # integer >= 1; Ja4Change Block-All facts that arm all-scope block
-window_secs = 900  # integer >= 1; whole-second window within which the facts must arrive
-
-[allowed_fqdn."<fqdn>:<port>"]
-early_data = { action = "notify" | "block", scope = "connection" | "fqdn" | "all" } | "ignore"
-ja4        = { action = "notify" | "block", scope = "connection" | "fqdn" | "all" } | "ignore"
-dns_assurance = "resolver_trusted" | "resolver_authenticated" | "delegated_dnssec"
-```
-
-- The allowlist is the set of `[allowed_fqdn."..."]` table keys, 1 through 32 tables; empty
-  or more than 32 is invalid configuration (exit 78). Each key is a literal `<fqdn>:<port>`
-  spelling (a bare FQDN key is invalid configuration). Existing FQDN/port validation rules
-  carry over unchanged: lowercase ASCII DNS hostname, canonical decimal port 1 through
-  65535, no leading zero, IP-literal-shaped entry invalid. Table keys are unique after
-  normalization (lowercase FQDN + canonical port); a duplicate-after-normalization is
-  invalid configuration (exit 78).
-- Ordinals are 0-based: 0 through 31 are assigned to the `[allowed_fqdn."..."]` tables in
-  ascending table-key order, not document order (the TOML parser iterates tables in sorted
-  key order), and `Config::allowlist_position` returns `Some(0)` for the first table; the
-  ordinal numbering carried in logs matches that same 0-based numbering. The allowlist and
-  its controls are built from the same table, so enforcement pairing is unaffected by the
-  ordering.
-- Every `[allowed_fqdn."..."]` table contains the mandatory `early_data`, `ja4` and
-  `dns_assurance` keys and an optional `cname_bailiwick` key; every other key remains invalid
-  configuration (exit 78).
-  Each per-FQDN control is an inline `{ action, scope }` table or the bare `"ignore"`
-  shorthand; missing `early_data`/`ja4` or an unknown key is invalid configuration (exit 78);
-  no defaults are supplied, consistent with the all-keys-mandatory doctrine. The `early_data`
-  key names the existing per-domain control (rp2e §Action catalog and attribution early upstream data); the `ja4` key names the
-  JA4 change-selecting control (T4).
-- Per-FQDN `action` is `notify` or `block`; `tarpit` is a reserved keyword for a future
-  action, rejected with an explicit reserved-keyword diagnostic (exit 78), never accepted as
-  an implemented runtime action. Per-FQDN `scope` is `connection`, `fqdn`, or `all` with
-  unchanged semantics (rp2e §Block and Notify semantics). The bare `"ignore"` shorthand is
-  the explicit per-FQDN opt-out: no action, no notification; the JA4 baseline is still recorded and
-  the change signal is suppressed.
-- `[any_illegal]` is mandatory with exactly the four keys `connect_parse`,
-  `host_not_allowlisted`, `tls_profile`, `ech`, each an inline `{ action, scope }` table;
-  `action` is `notify`|`block` (tarpit reserved, `ignore` invalid), `scope` is
-  `connection`|`all` (`fqdn`/`domain` invalid, exit 78); an absent group or a missing/unknown
-  key is invalid configuration (rp2e §Configuration surface (implemented; exact schema) preserved).
-- The three gate sections `[bad_handshake]`, `[illegal_fqdn]`, and `[ja4]` are
-  optional; when a section is present it carries exactly the two keys `threshold`
-  and `window_secs`, each an integer >= 1; a missing, unknown, or out-of-range key is invalid
-  configuration (exit 78); when absent the section's defaults `threshold = 1` and
-  `window_secs = 900` apply. Each class's gate counts only that class's facts: `bad_handshake`
-  counts every `AnyIllegal` fact with cause `ConnectParse`/`TlsProfile`/`Ech`; `illegal_fqdn`
-  counts every `AnyIllegal` fact with cause `HostNotAllowlisted`; `ja4` counts
-  `Ja4Change` facts only when their raw effect is `Block`/`all`. The gate is per-class (one
-  counter per class), never per-scope/per-domain. At the
-  default threshold of 1 the first deviation of a class arms all-scope block, sticky until
-  restart; raising a threshold is the operator's deliberate choice to tolerate a bounded
-  burst (§Design philosophy — the exit gate). These sections are the ONE deliberate exception to
-  the no-defaults doctrine.
-- An `[early_data]` per-class gate section is rejected at config load with exit 78
-  (EX_CONFIG) and a diagnostic naming the section: its all-scope block action is unreachable
-  by construction, because the only legal `block` scope for `early_data` is `connection`
-  (§F-02 close). Accepting the section as an inert knob would be a silent no-op, so existing
-  configurations that carry it fail boot by design. The per-connection early-data control and
-  the per-FQDN `early_data = { action, scope }` keys remain configurable and functional; only
-  this section's all-scope gate bar is removed.
-- **Breaking change:** the old `[any_illegal] scope = "..."` single-key form, the positional
-  `[actions]` arrays, and the `flare_only` literal are removed; the `ja4` control is new and
-  mandatory. SP-002's early-data `block` scope restriction stands — this amendment does
-  not supersede it: per-FQDN `early_data` block scope remains `connection` only (§F-02
-  close), `Block { All }` for early data stays forbidden, and `ja4` per-FQDN scope is
-  uniformly `connection`|`fqdn`|`all`. The upstream-sourced process-wide-latch concern is
-  resolved structurally, because no all-scope early-data block or gate section is configurable.
-- All keys are mandatory with no defaults and no environment or command-line override;
-  unknown keys or tables fail startup with exit 78 (EX_CONFIG) exactly as today — except the
-  three optional gate sections, which carry the defaults `threshold = 1` /
-  `window_secs = 900` (§Keyed configuration schema). Configuration validation timing and
-  procedure are unchanged.
-
-### Document bound
-
-`CONFIG_DOC_LIMIT` is raised from 4096 to 16384 bytes. The configuration clause (§Configuration & DNS) is
-amended to state a single TOML document of at most 16 KiB (16384 bytes), including comments
-and whitespace, with 1 through 32 `[allowed_fqdn."..."]` tables and a required `listen` key.
-Boot-time read only; zero runtime/heap impact; no runtime-surface expansion. The capacity
-clause (rp2e §Configuration surface (implemented; exact schema)) is amended to the new bound: the keyed full-schema 32-entry worst case
-is re-measured with the exact document serializer the parser reads (pinned by parser-real
-assertions in `src/config/mod.rs`) and must fit under 16 KiB. Neither a further cap expansion,
-an alias, a silent compact migration, nor a change to the legal literal set is implied.
-
-### Startup-final record shape
-
-The startup result is two record shapes, not one. Unresolved names are never embedded in the
-summary record:
-
-```
-level=info kind=startup_name secs=<n> ordinal=<0..31> name="<full fqdn>" outcome=<negative|no_eligible|failed|not_attempted>[ reason="<token>"]
-level=info kind=startup_final secs=<n> status="<full|degraded|failure|terminated>" allowance=<n> usable=<n> unresolved=<n> exchanges=<n> failed=<n> not_attempted=<n> dropped=<n> names_dropped=<n>
-```
-
-- Exactly one `startup_name` record is attempted per unresolved name, in ascending allowlist
-  ordinal order, before the summary. `name` is the full validated unresolved FQDN, at most
-  253 bytes, and is never truncated or elided; `ordinal` is the same 0-based allowlist
-  ordinal carried elsewhere in logs; `reason` appears only for the `failed` and
-  `not_attempted` outcomes. Resolved names are never emitted.
-- The summary embeds no names, so its field set is fixed and it fits its slot for any counter
-  values, including `u64::MAX`. It is attempted last, so the aggregate readiness outcome is
-  recorded even when every per-name record was dropped.
-- A per-name attempt that cannot be enqueued — full queue or encode overflow — is dropped
-  whole and increments the shared whole-record drop counter exactly once. `names_dropped`
-  reports how many of those failures were per-name attempts: it is a subset of the summary's
-  cumulative `dropped`, and the two are never summed. Counting, never truncation, remains the
-  only overflow response.
-
-Recorded worst-case encoded lengths, including the terminal newline framing, for the widest
-legal configuration (32 keyed FQDNs at the 253-byte maximum with `u64::MAX` counters) against
-the fixed 2048-byte slot:
-
-| Record kind | Worst case | Headroom |
-| --- | --- | --- |
-| `startup_name` | 380 B | 1668 B |
-| `startup_final` | 325 B | 1723 B |
-| `startup_warning` | 369 B | 1679 B |
-| `reject` | 406 B | 1642 B |
-| `early_activity` | 405 B | 1643 B |
-| `exchange_failed` | 341 B | 1707 B |
-| `fatal` | 360 B | 1688 B |
-| `shutdown_final` | 103 B | 1945 B |
-| `capacity_high` / `capacity_low` | 127 B / 125 B | 1921 B / 1923 B |
-| `queue_high` / `queue_low` | 124 B / 122 B | 1924 B / 1926 B |
-| `resolver_probe` | 1857 B | 191 B |
-| `monitor_summary` | 792 B | 1256 B |
-| `monitor_domain` | 1870 B | 178 B |
-| `monitor_capture` | 1237 B | 811 B |
-
-Both startup records fit with wide margins, so the encoded-entry requirement at §Verification requirements is met
-by measurement for every valid configuration. `monitor_domain` is now the tightest record in
-the vocabulary at 178 B of headroom against the 2048-byte slot, with `resolver_probe` next at
-191 B; any future addition to any monitor-family record shape must re-measure against the
-2048-byte slot before it is accepted.
-
 ## Per-control enforcement schema (T2/T3/T4/T6)
 
 This amendment documents the implemented per-control enforcement schema: the symmetry model
@@ -976,9 +986,10 @@ rejected). `ignore` is invalid on `any_illegal` at parse, so `decide()` never re
 **SP-001 preservation.** The SP-001 gate applies to ANY effect projecting to Block All, from
 any control, decomposed per class: each class's `WindowedCounter` counts only that class's
 facts — `bad_handshake` counts every `AnyIllegal` fact with cause `ConnectParse`/`TlsProfile`/
-`Ech`, `illegal_fqdn` every `AnyIllegal` fact with cause `HostNotAllowlisted`, and `early_data`
-/`ja4` only their per-FQDN facts projecting to Block All; a not-yet-crossed Block All
-downgrades to BaselineOnly. Each configurable gate class's threshold and window are operator-configurable via
+`Ech`, `illegal_fqdn` every `AnyIllegal` fact with cause `HostNotAllowlisted`, and the `ja4`
+gate counts only its raw `block`/`all` projections; the per-FQDN `early_data` control never
+projects to Block All (its `block` scope is `connection` only, so there is no reachable
+early-data Block All); a not-yet-crossed Block All downgrades to BaselineOnly. Each configurable gate class's threshold and window are operator-configurable via
 its optional gate section (`[bad_handshake]`, `[illegal_fqdn]`, `[ja4]`,
 §Keyed configuration schema), defaulting to `threshold = 1` / `window_secs = 900`; at the
 default, the first Block-All projection of a class arms that class's latch (sticky until
@@ -1132,7 +1143,7 @@ relocations are counted in a separate bounded fact disjoint from `dp=`, so the d
 counter remains a clean signal; the probe record carries its own relocation segment. This
 respects §DoT→plain downgrade counter (`dp=` remains the sole serving-downgrade surface) and §Sweep semantics (probe state machine) (probe
 relocations no longer fold into `dp=`). The new monitor field is re-measured against the
-8192-byte slot headroom (§Startup-final record shape). Implementation folds into a later sub-mission of this
+2048-byte slot headroom (§Startup-final record shape). Implementation folds into a later sub-mission of this
 package; this amendment records the binding semantics.
 
 #### SP-010 — Log-queue priority classes
@@ -1169,7 +1180,7 @@ entry, no per-IP element); there is no per-(ordinal, IP) baseline. The reported 
 could belong to a different peer than the one whose change fired, so the triggering peer's
 source address is carried in the flare/monitor record as a fixed tagged IPv4/IPv6 union,
 aligning the reported fingerprint with the change that fired. The monitor record grows
-accordingly and is re-measured against the 8192-byte slot headroom (§Startup-final record shape). Implementation
+accordingly and is re-measured against the 2048-byte slot headroom (§Startup-final record shape). Implementation
 folds into sub-mission 6 of this package, fulfilled by the alox7 F-12 increment; this
 amendment records the binding semantics.
 
@@ -1186,18 +1197,26 @@ subsequent distinct fingerprint is a change signal that selects the configured p
 `ja4` action, whether or not the set has capacity for it. The set remains the immutable
 comparison reference and is never updated by overwrite; capacity overflow additionally
 suppresses the add, retains only the newest changed value, and latches the detail-loss flag
-(F-08). The recorded baseline outcome vocabulary is therefore: row empty → seed (recording,
-never an action, `ja4_seed`); value already in the row → unchanged (no signal, no seed); new
-value with capacity → change signal and insert; new value at capacity → change signal, no
-insert, loss latch. `ignore` continues to suppress the change signal only; the baseline is
-still recorded. JA4 continues to introduce no cipher-suite or ALPN policy and exerts no
-negotiation influence.
+(F-08). The recorded baseline outcome vocabulary is the authoritative four-row table:
 
-Consequences: `ja4_seed` counts at most one event per ordinal per process (≤ 32); the
-per-ordinal change counter `d<j>j` now counts in-capacity deviations as well as overflow
-ones, with `d<j>v` and `d<j>p` carrying the triggering value and peer for each counted
-change. Storage is unchanged: 32 ordinals × 16 entries × 36 B = 18,432 B, boot-fixed, zero
-post-boot allocation, monitor grammar unchanged.
+| Value relative to the ordinal's row | Retention | Decision |
+| --- | --- | --- |
+| Empty row | Insert first value; count one seed | None (recording; `ja4_seed`) |
+| Already present | No change | None |
+| New, space remains | Insert without overwriting | Change |
+| New, row full | Do not insert; signal loss of detail | Change |
+
+Rows are per ordinal, **not** per peer: 32 ordinals × 16 entries × 36 B = 18,432 B, boot-fixed, zero
+post-boot allocation, monitor grammar unchanged. The baseline is never updated by overwrite: a
+present value is never re-inserted, and a value at row full is not inserted. Seeding is the
+first distinct fingerprint only, so `ja4_seed` counts at most one event per ordinal per process
+(≤ 32); the per-ordinal change counter `d<j>j` counts in-capacity deviations as well as overflow
+ones, with `d<j>v` and `d<j>p` carrying the latest counted change and its triggering peer
+together per ordinal. `"ignore"` suppresses the change signal only; the baseline is always
+recorded. The decision is capacity-independent: overflow suppresses detail only — the
+detail-loss flag `d<j>x` / `dx=` is a latched boolean, not a counted fact, and does not fold
+into `facts_total` — never whether a deviation is decided. JA4 continues to introduce no
+cipher-suite or ALPN policy and exerts no negotiation influence.
 
 This supersedes the T4 statement that the baseline is "per-ordinal+address" (§T4 — JA4
 action-selecting) and the corresponding JA4 section sentence: the baseline is per-ordinal,
@@ -1290,32 +1309,21 @@ The DoT handshake clauses (`alumina-dot-chain-v1-v5`, §Verifier — strict pin 
 
 #### F-12 — Monitor loss-flag render compacts to a single `dx=` bitset
 
-The per-ordinal JA4-change detail-loss flag (`d<j>x`, F-08, §F-08 — JA4 baseline overflow suppresses detail, never the deviation decision) is a latched boolean per ordinal, rendered by the monitor record as one `d<j>x=1` key per latched ordinal. With all 32 ordinals latched the per-ordinal renders add 214 B to the worst-case monitor record, pushing it to 8372 B — over the 8192-byte log-slot bound (§Verification requirements), which would have made `enqueue_reserved` silently drop the record (violating the §Verification requirements "every valid configuration" guarantee and the §Startup-final record shape headroom known risk). Resolution: the 32 latched per-ordinal flags render as a single `dx=<hex>` 32-bit bitset — bit i = ordinal i's `ja4_change_loss` latch, lowercase hex, leading zeros omitted, emitted once only when any flag is set (`encode_monitor`, `src/log/encoding.rs::write_monitor_loss_bitset`). The per-ordinal latch and accessor are unchanged (`src/enforcement/monitor.rs`); only the render compacts, so the fixed profile and zero-heap record path are preserved. `saturate_all_for_test` now latches all 32 flags so the worst-case slot test exercises the bitset render. The worst-case monitor record re-measures at 8170 B against the 8192-byte slot — 22 B of headroom — restoring the §Verification requirements guarantee and superseding the stale 8139 B / 53 B measurement (§Startup-final record shape). This supersedes the F-08 section's `d<j>x` render reference (§F-08 — JA4 baseline overflow suppresses detail, never the deviation decision) and its Status row: the loss-flag vocabulary is now the single `dx=` bitset. It also corrects SP-013 (§SP-013 — Latest-change value keyed per-ordinal with triggering peer source address): the first-seen JA4 baseline is per-ordinal (SP-005, `Ja4BaselineTable`, `src/runtime/reactor.rs` — a 36-byte JA4 per entry, no per-IP element), the latest changed JA4 is keyed per-ordinal, and the triggering peer's source address is carried in the flare/monitor record as a fixed tagged IPv4/IPv6 union — there is no per-(ordinal, IP) baseline. SP-013's forward reference ("sub-mission 6") is fulfilled by this increment. Deterministic tests prove the exact monitor grammar (`dx=1` for a single ordinal-0 latch) and the worst-case slot fit with margin (`logging_monitor_summary_exact_grammar_and_zero_suppression`, `logging_worst_case_record_per_kind_fits_the_slot_with_margin`, `src/log/tests.rs`).
+The per-ordinal JA4-change detail-loss flag (`d<j>x`, F-08, §F-08 — JA4 baseline overflow suppresses detail, never the deviation decision) is a latched boolean per ordinal, rendered by the monitor record as one `d<j>x=1` key per latched ordinal. With all 32 ordinals latched, 32 per-ordinal `d<j>x=1` renders would add 214 B to the monitor summary core and risk overflowing the fixed 2048-byte slot (§Verification requirements), making `enqueue_reserved` silently drop the record (violating the "every valid configuration" guarantee). Resolution: the 32 latched per-ordinal flags render as a single `dx=<hex>` 32-bit bitset — bit i = ordinal i's `ja4_change_loss` latch, lowercase hex, leading zeros omitted, emitted once only when any flag is set (`encode_monitor`, `src/log/encoding.rs::write_monitor_loss_bitset`). The per-ordinal latch and accessor are unchanged (`src/enforcement/monitor.rs`); only the render compacts, so the fixed profile and zero-heap record path are preserved. `saturate_all_for_test` now latches all 32 flags so the worst-case slot test exercises the bitset render. With the family split (§2 KiB log slot and monitor family split) the summary core carries the `dx=` bitset and fits the fixed 2048-byte slot, where the worst-case monitor records re-measure (monitor_summary 792 B / 1256 B, monitor_domain 1870 B / 178 B, monitor_capture 1237 B / 811 B), restoring the §Verification requirements guarantee for every record kind (§Startup-final record shape). This supersedes the F-08 section's `d<j>x` render reference (§F-08 — JA4 baseline overflow suppresses detail, never the deviation decision) and its Status row: the loss-flag vocabulary is now the single `dx=` bitset. It also corrects SP-013 (§SP-013 — Latest-change value keyed per-ordinal with triggering peer source address): the first-seen JA4 baseline is per-ordinal (SP-005, `Ja4BaselineTable`, `src/runtime/reactor.rs` — a 36-byte JA4 per entry, no per-IP element), the latest changed JA4 is keyed per-ordinal, and the triggering peer's source address is carried in the flare/monitor record as a fixed tagged IPv4/IPv6 union — there is no per-(ordinal, IP) baseline. SP-013's forward reference ("sub-mission 6") is fulfilled by this increment. Deterministic tests prove the exact monitor grammar (`dx=1` for a single ordinal-0 latch) and the worst-case slot fit with margin (`logging_monitor_summary_exact_grammar_and_zero_suppression`, `logging_worst_case_record_per_kind_fits_the_slot_with_margin`, `src/log/tests.rs`).
 
-## Lossless peer-IP hex render and 10 KiB log slot
+## Lossless peer-IP hex render
 
 The alox7 F-12 monitor record (§F-10 — Zero-TTL entries never admit stale serving; refresh at the one-second boundary) carries the latest JA4-change overflow's triggering
 peer as a fixed tagged IPv4/IPv6 union rendered through `IpAddr` Display (`d<j>p`). The
 widest legal peer — a full 16-byte IPv6 address — renders as 39 characters (`ffff:ffff:ffff:
-ffff:ffff:ffff:ffff:ffff`), and with the 8 KiB slot the all-saturated monitor worst case
-overflows the fixed 8192-byte slot (§Verification requirements), silently dropping the record and violating the
+ffff:ffff:ffff:ffff:ffff`), and without it the all-saturated monitor worst case would
+overflow the fixed 2048-byte slot (§Verification requirements), silently dropping the record and violating the
 "every valid configuration" guarantee. Resolution: the `d<j>p` peer-address field renders as
 raw lowercase hex of the address's fixed bytes — V4 = 8 chars, V6 = 32 chars, each byte
 zero-padded to two digits so leading zeros are never dropped (lossless; `203.0.113.1` →
 `cb007101`) — written straight into the entry with no intermediate allocation
-(`push_indexed_key_addr`, `src/log/encoding.rs::push_indexed_key_addr`), preserving the zero-heap record path. The log slot
-is widened from 8 KiB to a fixed 10 KiB (`SLOT_BYTES = 10 * 1024`, `src/log/mod.rs`; the queue
-stays 256 slots, `LOG_QUEUE_BYTES = 256 × 10 KiB`, `src/inventory.rs`), and the worst-case
-monitor record re-measures at 8191 B against the 10240-byte slot — 2049 B of headroom.
-The fixed profile is restated unchanged
-except for the log queue geometry: 512 tunnels, 128 pending setups, two 128 KiB per-slot
-buffers, 128 MiB traffic storage, the 256 × 10 KiB log queue, 16-op/64 KiB visits,
-at-most-256-visit recheck, DNS response/candidate/incident caps, the 90-second startup
-window, and all deadlines — 10/2/300/5/8/3600 seconds. Deterministic tests prove the exact
-monitor grammar renders `d0p="cb007101"` for the V4 peer and the all-saturated monitor
-record with a full V6 max peer fits the 10240-byte slot with margin
-(`logging_monitor_summary_exact_grammar_and_zero_suppression`,
-`logging_worst_case_record_per_kind_fits_the_slot_with_margin`, `src/log/tests.rs`).
+(`push_indexed_key_addr`, `src/log/encoding.rs::push_indexed_key_addr`), preserving the zero-heap record path. The peer-IP worst case is re-measured against the fixed
+2048-byte slot at §2 KiB log slot and monitor family split.
 
 ## 2 KiB log slot and monitor family split
 
@@ -1328,15 +1336,13 @@ response/candidate/incident caps, the 90-second startup window, and all deadline
 (`SLOT_BYTES = 2 * 1024`, `src/log/mod.rs::SLOT_BYTES`; `MONITOR_RECORD_MAX = 2048`, `src/log/mod.rs::MONITOR_RECORD_MAX`; the
 queue stays 256 slots, `QUEUE_SLOTS = 256`, `src/log/mod.rs::QUEUE_SLOTS`, with
 `LOG_QUEUE_BYTES = 256 × 2 KiB`, `src/inventory.rs::LOG_QUEUE_BYTES`, and the compile-time assertion
-`QUEUE_SLOTS * SLOT_BYTES == LOG_QUEUE_BYTES`, `src/log/mod.rs`), replacing the alox8 10 KiB
-geometry.
+`QUEUE_SLOTS * SLOT_BYTES == LOG_QUEUE_BYTES`, `src/log/mod.rs`), superseding the earlier alox8 wider-slot geometry.
 
 The monitor family is split into an always-emitted, authoritative `kind=monitor` summary and
 best-effort `monitor_domain` / `monitor_capture` detail batches. The summary carries a fixed
 core — 13 globals, 10 scalars, 19 `c<i>` counters, 4 `unk<i>` counters, and the `dx=` loss
 bitset — and is enqueued reserved (commit-point, `enqueue_reserved(Kind::Monitor, …)`,
-`src/log/queue.rs::LogStore::enqueue_reserved`) at every report cadence, so the aggregate readiness outcome is always
-recorded even when every detail batch is dropped. The detail batches are best-effort:
+`src/log/queue.rs::LogStore::enqueue_reserved`) at every report cadence, so the aggregate readiness outcome is attempted as a reserved summary at each report cadence — bounded reservation does not guarantee delivery — even when every detail batch is dropped. The detail batches are best-effort:
 `monitor_domain` packs the 32 domain blocks into 3 batches (~11/11/10 blocks, `DOMAIN_BATCH
 = 11`, `src/log/mod.rs::DOMAIN_BATCH`) and `monitor_capture` packs the 64 capture details into 3 batches
 (~22/22/20 details, `CAPTURE_BATCH = 22`, `src/log/mod.rs::CAPTURE_BATCH`), each batch ≤ 2048 B with
