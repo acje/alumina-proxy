@@ -3236,6 +3236,161 @@ mod production_apply_route {
         observed_negative_matrix(true);
     }
 
+    fn seeded_two_port_cache(strong_minimum: &str) -> (Config, Cache, Schedules) {
+        use crate::dns::cache::{StagedPositive, evidence::Evidence};
+        use crate::dns::transport::FailureReason;
+
+        let cfg = parse_config_document(&format!(
+            r#"listen = "0.0.0.0:8080"
+startup_unresolved_allowance = 0
+resolver = ["1.1.1.1#resolver.example#pin-sha256=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="]
+recursive_dnssec_policy = "root_validating_no_stale"
+[any_illegal]
+connect_parse = {{ action = "notify", scope = "connection" }}
+host_not_allowlisted = {{ action = "block", scope = "all" }}
+tls_profile = {{ action = "block", scope = "all" }}
+ech = {{ action = "block", scope = "connection" }}
+[allowed_fqdn."sub.example.org:443"]
+early_data = "ignore"
+ja4 = "ignore"
+dns_assurance = "resolver_trusted"
+[allowed_fqdn."sub.example.org:8443"]
+early_data = "ignore"
+ja4 = "ignore"
+dns_assurance = "{strong_minimum}"
+"#,
+        ))
+        .unwrap();
+        let mut cache = Cache::for_config(&cfg).unwrap();
+        let mut schedules = Schedules::new(cache.name_count()).unwrap();
+        let source = ResolverSource::index(0).unwrap();
+        let proof = Evidence::new(true, true, true, source, Some(60), 100).unwrap();
+        for index in 0..cache.name_count() {
+            let name = cache.name_index(index).unwrap();
+            for (family, addr) in [
+                (Family::A, NumericAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+                (
+                    Family::Aaaa,
+                    NumericAddr::V6("2606:4700:4700::1111".parse().unwrap()),
+                ),
+            ] {
+                let staged = StagedPositive::stage_with_evidence(
+                    name,
+                    family,
+                    Generation::INITIAL,
+                    &[addr],
+                    100,
+                    60,
+                    Some(proof),
+                )
+                .unwrap();
+                cache.publish_positive(&staged).unwrap();
+                schedules
+                    .note_exchange_failure(index, family, 100, FailureReason::Connect)
+                    .unwrap();
+            }
+        }
+
+        (cfg, cache, schedules)
+    }
+
+    fn check_two_port_nxdomain(strong_minimum: &str, ad: bool) {
+        use crate::dns::cache::CacheError;
+        use crate::dns::publication::ApplyContext;
+
+        let (cfg, before, schedules_before) = seeded_two_port_cache(strong_minimum);
+        let trusted = cfg.allowlist_position("sub.example.org", 443).unwrap();
+        let strong = cfg.allowlist_position("sub.example.org", 8443).unwrap();
+        let source = ResolverSource::index(0).unwrap();
+        let zones = BailiwickZones::from_allowlist(cfg.allowlist(), cfg.cname_bailiwick()).unwrap();
+        let mut ws = ResponseWorkspace::default();
+        for (index, sibling_index, covered) in [
+            (trusted, strong, false),
+            (strong, trusted, false),
+            (strong, trusted, true),
+        ] {
+            let (mut cache, mut schedules) = (before, schedules_before);
+            let mut msg = header(1, true, 3, 1, 0, u16::from(covered), 0);
+            msg[3] |= u8::from(ad) << 5;
+            msg.extend_from_slice(&qname_bytes("sub.example.org"));
+            msg.extend_from_slice(&[0, 1, 0, 1]);
+            if covered {
+                msg.extend_from_slice(&soa_record("example.org", 60, 60));
+            }
+            let name = cache.name_index(index).unwrap();
+            let tags = cache.generations_before_query(name, Family::A).unwrap();
+            let reply = ParsedReply::parse_reply(
+                &mut ws,
+                &zones,
+                cfg.allowlist().get(index).unwrap(),
+                Family::A,
+                1,
+                &msg,
+            )
+            .unwrap();
+            let result = reply.observe().apply(
+                &mut cache,
+                &mut schedules,
+                ApplyContext {
+                    index,
+                    generation: tags.queried,
+                    other_generation: Some(tags.other),
+                    query_family: Some(Family::A),
+                    receipt: 102,
+                    now: 102,
+                },
+                ApplyOrigin {
+                    source,
+                    query_floor: 101,
+                    origin_authenticated: true,
+                    origin_policy: cfg.resolver_set().policy_of(source.get()),
+                },
+            );
+            if index == strong && !covered {
+                assert!(matches!(
+                    result,
+                    Err(DnsError::Cache(CacheError::InsufficientAssurance))
+                ));
+                assert_eq!(cache, before);
+                assert_eq!(
+                    schedules, schedules_before,
+                    "no success bookkeeping on refusal"
+                );
+                assert!(cache.is_name_admissible(name, 102).unwrap());
+            } else {
+                let (kind, _, incidents) = result.unwrap();
+                assert_eq!(kind, PublishedKind::Negative);
+                assert_eq!(
+                    incidents.per_type,
+                    [PerTypeTransition::Recovered { duration: 2 }; 2]
+                );
+                let sibling = cache.name_index(sibling_index).unwrap();
+                for family in [Family::A, Family::Aaaa] {
+                    assert!(cache.entry(name, family).unwrap().is_empty());
+                    assert_eq!(
+                        schedules.due_time(index, family).unwrap(),
+                        Some(if covered { 162 } else { 104 })
+                    );
+                    assert_eq!(cache.entry(sibling, family), before.entry(sibling, family));
+                    assert_eq!(
+                        schedules.due_time(sibling_index, family),
+                        schedules_before.due_time(sibling_index, family)
+                    );
+                    assert_eq!(
+                        schedules.incident(sibling_index, family),
+                        schedules_before.incident(sibling_index, family)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nxdomain_is_scoped_to_the_queried_host_port() {
+        check_two_port_nxdomain("resolver_authenticated", false);
+        check_two_port_nxdomain("delegated_dnssec", true);
+    }
+
     #[test]
     fn actual_observer_sees_only_nodata_family_and_incident_recovery() {
         observed_negative_matrix(false);

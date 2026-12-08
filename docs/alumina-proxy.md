@@ -1,5 +1,7 @@
 # Alumina Proxy - Domain-level filtering for HTTPS egress
 
+Specification revision: v0.1.0 (reconciled).
+
 ## Overview
 
 Alumina is a non-terminating forward proxy for HTTPS over TCP, admitting connections to a configured FQDN allowlist. Its priorities are integrity, bounded resources, low latency, least privilege, and a minimal feature set. It supports a single golden-path profile: a simple, known-good, cloud-platform-agnostic configuration, rather than general compatibility or automatic negotiation between proxy operating modes. Environments whose complexity or technical debt prevents adopting this profile should use a more capable alternative, such as GCP Secure Web Proxy. Application-protocol verification is not a goal.
@@ -84,6 +86,7 @@ Alumina's own configuration is strict; client input is accepted where variants h
 
 - **Version offer:** Require the `supported_versions` extension with TLS 1.3 (`0x0304`) as its only non-GREASE version. Reject missing extensions, TLS 1.2 fallback offers, and other non-GREASE versions. TLS 1.3-only is a golden-path profile requirement, not a security control: clients must be configured with TLS 1.3 as their minimum version. Require the TLS 1.3 ClientHello `legacy_version` value `0x0303` and the single null legacy compression method. Accept handshake record legacy versions `0x0301` and `0x0303` for the initial ClientHello; these compatibility fields do not enable a TLS 1.2 parsing path. Reject SSLv2 framing and non-handshake records before the initial ClientHello is complete. The first record contains at least the four-byte handshake header. Each plaintext record payload is at most 16 KiB; the declared handshake, including its four-byte header, is also at most 16 KiB. Neither bound replaces the 64 KiB buffered-wire limit. Enforce the separate caps: 64 distinct extensions tracked, 32 offered `supported_versions` entries retained, and 64 signature algorithms; an offered `signature_algorithms` list exceeding 64 entries is rejected as a TLS-profile failure, never truncating the JA4 fingerprint input.
 - **Identity and framing:** Require exactly one `server_name` extension containing exactly one entry of type `host_name` (0), matching the approved CONNECT hostname. Compare the name case-insensitively after removing a single trailing dot; reject an empty, IP-literal, or otherwise invalid hostname. Validate enclosing lengths, vectors, and extension boundaries; reject duplicate extensions and malformed or ambiguous identity. Well-framed unknown extensions and GREASE values may be skipped by length; do not introduce cipher-suite or ALPN policy.
+- **Declared handshake length:** At the handshake scan, reject a declared total above 16 KiB as a TLS-profile failure rather than collecting subsequent records to complete it. A total of exactly 16 KiB passes this length check only.
 - **ECH:** Reject the `encrypted_client_hello` (`0xfe0d`) extension and the `encrypted_server_name` (`0xffce`) codepoint, including ECH GREASE, regardless of outer SNI; `0xff01` (`renegotiation_info`) is not an ECH signal. Golden-path clients must not send ECH. Never strip or rewrite extensions.
 - **Inspection scope:** Inspect only the initial ClientHello, preserving fragmentation and all buffered bytes. Later handshake messages and encrypted application traffic remain opaque. A second ClientHello following a HelloRetryRequest is not inspected; it adds no capability beyond the accepted domain-fronting limitation. The version check constrains the client's advertised profile; it does not authenticate the upstream server or independently verify the version actually negotiated by the endpoints.
 
@@ -124,7 +127,9 @@ required values. DNS and network failures are not configuration errors.
   order, not document order. The same hostname on different ports has distinct
   ordinals and independently configured controls and assurance requirements.
   CONNECT and SNI compare canonical names case-insensitively. DNS queries use
-  absolute names without search suffixes.
+  the absolute hostname, without the port or a search suffix. The ordinal,
+  not the wire name, identifies the configured entry for admission and startup
+  accounting.
 - `startup_unresolved_allowance` is an integer from zero through the number of
   keyed entries minus one. Zero requires every entry to be usable; every valid
   allowance requires at least one usable entry. It never grants destination
@@ -263,7 +268,7 @@ service. Resolve before opening the listener. Refresh independently of
 requests; a request never triggers or waits for a lookup.
 
 - **Startup deadline:** Startup proceeds in fixed order: privilege check, configuration read (allowlist and resolver set), storage initialization, DNS startup window, then listener opening. After local validation and storage initialization, set an absolute monotonic deadline 90 seconds ahead, before the first DNS connection attempt. It cannot be extended or supplemented by a network-readiness phase. Clip each exchange deadline to it, including TCP establishment and response processing. Check the clock before publication; only results fully validated and published strictly before the deadline count.
-- **Startup readiness:** An allowlist entry is usable only if the current cache contains a binding admissible at the decision instant under that ordinal's address, lifetime, and assurance requirements; other entries, including validated negatives and unattempted entries, are unresolved. Open the listener early only when all names are usable, atomically rechecking cache and deadline. Otherwise, at the deadline evaluate the cache once: serve if the unresolved count is at most `startup_unresolved_allowance`, or exit with status 75 (EX_TEMPFAIL) for external restart. On expiry, cancel the outstanding exchange, close its transport, and invalidate obsolete work before background resolution resumes.
+- **Startup readiness:** Count each allowlist ordinal once. It is usable only if its cache contains a binding admissible at the decision instant under its address, lifetime, and assurance requirements; otherwise it is unresolved. Two ports on one hostname can have different outcomes. Open the listener early only when all entries are usable, atomically rechecking cache and deadline. Otherwise, at the deadline evaluate the cache once: serve if the unresolved count is at most `startup_unresolved_allowance`, or exit with status 75 (EX_TEMPFAIL) for external restart. On expiry, cancel the outstanding exchange, close its transport, and invalidate obsolete work before background resolution resumes.
 - **Degraded serving:** The allowance applies only at startup; subsequent availability follows the normal cache and DNS incident rules. Consistent with the [runtime surface](#architecture), Alumina exposes no readiness endpoint.
 - **Startup diagnostics:** Attempt one global `startup_warning` on the first
   exchange failure. Suppress individual first-failure warnings and hourly
@@ -280,8 +285,13 @@ requests; a request never triggers or waits for a lookup.
 ### Post-window probe sweep
 
 Run at most one sweep after the startup decision permits serving. It is not
-a readiness phase, does not delay listener opening, and shares the bounded
-owner loop. Skip a single-resolver set; defer while failback is in flight.
+a readiness phase and does not delay listener opening. New sweep exchanges
+share the [round-robin scheduling and start-rate guard](#cache-lifetime-refresh-and-connection-attempts)
+with refresh. Two backup probes for ordinal 0, family A, cannot start in the
+same whole second. The permitted pre-response FIN restart of an ordinary DoT
+exchange is not a new scheduled exchange; it retains its original deadline
+and is never available to a sweep probe. Skip a single-resolver set; defer
+while failback is in flight.
 Leave all resolvers already exercised during the startup window `not_probed`.
 For each remaining resolver, on the idle transport, relocate temporarily and
 run one ordinal-0 A exchange with the standard five-second deadline. Restore
@@ -350,10 +360,21 @@ is conditional on the applicable generation and assurance checks.
 
 For negative classification, an authority SOA, when present, must be exactly one IN-class SOA with valid RDATA whose owner is the terminal name or its ancestor at a DNS label boundary. The terminal name is the queried hostname for a direct answer, or the final target of the rooted CNAME chain. A malformed, non-covering, or ambiguous authority SOA is an exchange failure. NXDOMAIN does not require an SOA; Alumina's golden-path NODATA classification does.
 
+For a classified NXDOMAIN, compare **both** A and AAAA generations of the
+queried allowlist ordinal (`hostname:port`) with those captured at exchange
+start. If either changed, conclude `Superseded` before checking assurance:
+no eviction, rescheduling, incident change, or counted failure. Otherwise
+check the reply against [that ordinal's minimum](#per-entry-dns-assurance-and-qualified-admission)
+at publication. Without an SOA, `resolver_trusted` can accept the negative;
+neither strong minimum can, even with AD=1. A below-minimum reply publishes
+nothing: preserve both families' bindings, proof, and authorization deadlines;
+count `insufficient_assurance` and apply ordinary failure backoff and incident
+accounting only to the queried family.
+
 | Outcome | Required response | Cache action |
 | --- | --- | --- |
 | Positive | `NOERROR` with answer-section addresses of the requested type at the queried or CNAME terminal name | Replace the queried type after candidate eligibility, TTL, and assurance checks; do not preserve old addresses merely because the new answer has no cacheable eligible bindings |
-| NXDOMAIN | `NXDOMAIN` with any valid rooted CNAME chain and no contradictory requested-type address data at its terminal name; SOA optional | Apply to both types of the queried allowlisted hostname: evict immediately, update schedules, clear exchange-failure incidents, and invalidate older work |
+| NXDOMAIN | `NXDOMAIN` with any valid rooted CNAME chain and no contradictory requested-type address data at its terminal name; SOA optional | On acceptance, immediately evict A and AAAA together for the queried ordinal and invalidate older work for both. Then update both refresh schedules and clear both exchange-failure incidents. Do not change another ordinal's cache, schedules, or incidents, even for the same hostname on another port. |
 | NODATA | `NOERROR` with no answer-section addresses of the requested type at the queried or CNAME terminal name, and a valid covering authority SOA | Evict the queried type immediately after assurance checks |
 | Exchange failure | Timeout, `SERVFAIL`, `REFUSED`, other error codes, referral, unsupported DNAME, incomplete chain, empty `NOERROR` without a covering SOA, or malformed, mismatched, oversized, or contradictory response, or `insufficient_assurance` | Publish nothing; retain previous bindings only within their existing freshness and retirement deadlines |
 
@@ -375,19 +396,19 @@ An empty answer section alone is not NODATA. A referral does not become a negati
   requirement. Check the boundaries immediately before each dial, even if a
   timer is delayed. Failures, client activity and successful dials cannot
   extend any deadline. A replacement or eviction invalidates earlier bindings
-  immediately; NXDOMAIN applies to both families and NODATA only to the
-  queried family. Retirement does not close established tunnels, stop retries,
+  immediately, within the scope of the [published outcome](#dns-response-outcomes).
+  Retirement does not close established tunnels, stop retries,
   remove the entry, or terminate the process.
 - Capture generations when the exchange starts. Validate and stage the
   complete reply, then replace the relevant cache entry in one owner
-  transition. Do not merge old addresses. Advance generations on each
-  replacement or eviction; NXDOMAIN supersedes pending work in both families.
+  transition. Do not merge old addresses. Advance the generation of each
+  replaced or evicted family.
   See [Qualified admission](#hardening-per-entry-dns-assurance-and-qualified-admission)
   for generation and assurance checks before publication.
 
-- **Refresh scheduling:** After a positive answer with cacheable bindings, schedule the next normal refresh at receipt plus `min(900 seconds, max(5 seconds, entry TTL))` for a nonzero TTL, or one second for a raw zero TTL. These are due times, not freshness extensions. Refresh due times, backoff and the start-rate guard use whole seconds truncated from a single monotonic anchor. Track due work in a fixed table with one due time per name and record type and no separate query queue; superseding work overwrites the due time, so at most one query per name and record type is pending. Each record type maintains independent due times and retry state; an outcome for one type must not alter the other's state except for name-wide NXDOMAIN. Due entries share the single DNS transport and may wait behind other exchanges. Scan the table in fixed rotating round-robin order so repeated failures cannot monopolize transport access. Start at most one query per name and record type per second. These intervals establish due times, not guaranteed query start times under contention. Client requests cannot accelerate refresh or retries.
-- **Negative refresh scheduling:** A validated negative answer with an authority SOA schedules the next normal refresh using `min(900 seconds, max(30 seconds, min(SOA TTL, SOA.MINIMUM)))`, measured from receipt. NXDOMAIN applies this due time to both record types and supersedes older work; NODATA applies it only to the queried type. Negative TTL controls retry scheduling, never positive authorization: its expiry cannot restore evicted bindings. A validated NXDOMAIN without an SOA schedules both record types with the bounded retry backoff instead. These are fixed profile rules, not configuration options.
-- **Refresh failures and recovery:** An exchange failure ends the affected resolution attempt; schedule later attempts from completion using 1, 2, 4, 8, 16, then 30-second capped backoff. The minimum normal refresh interval does not apply to failure retries. Keep retry state distinct for A and AAAA; only a validated positive answer with cacheable bindings for the affected type resets its backoff. Retry missing or retired bindings using bounded backoff; evicted bindings use negative refresh scheduling when an SOA is available, otherwise backoff. Continue background attempts for as long as the process serves traffic. Repeated NXDOMAIN answers without an SOA and positive answers without cacheable bindings advance rather than reset retry backoff. An answer for another type must not reset a failing type's backoff or extend its authorization. A failing name cannot monopolize DNS work.
+- **Refresh scheduling:** After a positive answer with cacheable bindings, schedule the next normal refresh at receipt plus `min(900 seconds, max(5 seconds, entry TTL))` for a nonzero TTL, or one second for a raw zero TTL. These are due times, not freshness extensions. Refresh due times, backoff and the start-rate guard use whole seconds truncated from a single monotonic anchor. Track one due time per ordinal and family, without a separate query queue; superseding work overwrites the due time. Families maintain independent due times and retry state except when the ordinal publishes NXDOMAIN. Scan due entries in fixed rotating round-robin order on the single transport. Start at most one new scheduled exchange per ordinal and family in each whole second, not one per resolver or per wire send. A due time does not guarantee a start under contention; client requests cannot accelerate refresh or retries.
+- **Negative refresh scheduling:** A published negative with an authority SOA schedules the next normal refresh using `min(900 seconds, max(30 seconds, min(SOA TTL, SOA.MINIMUM)))`, measured from receipt. NXDOMAIN sets both due times of the queried ordinal; NODATA sets only the queried family's. Negative TTL controls retry scheduling, never positive authorization: its expiry cannot restore evicted bindings. An accepted NXDOMAIN without an SOA schedules both families using bounded retry backoff; it is a successful negative exchange, not a counted failure or a backoff reset.
+- **Refresh failures and recovery:** An exchange failure ends the affected resolution attempt; schedule later attempts from completion using 1, 2, 4, 8, 16, then 30-second capped backoff. The minimum normal refresh interval does not apply to failure retries. Keep retry state distinct for A and AAAA; only a published positive answer with cacheable bindings for the affected type resets its backoff. Retry missing or retired bindings using bounded backoff; evicted bindings use negative refresh scheduling when an SOA is available, otherwise backoff. Continue background attempts for as long as the process serves traffic. Repeated publications of NXDOMAIN without an SOA or of positives without cacheable bindings advance rather than reset retry backoff. An answer for another type must not reset a failing type's backoff or extend its authorization. A failing name cannot monopolize DNS work.
 - **Bounds and retries:** Enforce the initial resource profile for DNS messages, record counts, CNAME chain length, and outstanding queries. Reject loops and results exceeding capacity rather than retaining an arbitrary truncated subset. Each DNS exchange has a 5-second deadline. Make at most four sequential upstream connection attempts per tunnel, each with a 2-second deadline within the absolute setup deadline. Immediately before each actual attempt, including a delayed retry, read the ordinal's current A and AAAA entries using the owner clock. Ignore any family without a currently admissible binding or whose attempt index is exhausted. If both families remain, use IPv4 for the first attempt and otherwise the family not used by the previous attempt; if one remains, use it. Within a family, use the address at index n, where n is the number of earlier attempts in that family; the family is exhausted when n reaches the entry's current address count. The tunnel stores only these per-family attempt counts, never addresses or cache references, so a replacement between attempts takes effect at the next attempt. Stop when no family remains. Revalidate address eligibility before each attempt. Commit the peer at the first successful TCP connection; retry only failed connection establishment and never replace a connected peer. Cache updates do not change the peer of an established tunnel.
 
 <a id="hardening-per-entry-dns-assurance-and-qualified-admission"></a>
@@ -447,12 +468,14 @@ proof even while its address is fresh or stale-servable. Family order, attempt
 budgets, and established-peer semantics are unchanged; later proof expiry tears
 nothing down.
 
-Current proof is the checked evidence projection when asked: valid from the conservative query-start floor (inclusive) until the floor
-plus the raw supporting TTL capped at 86400 seconds (exclusive). Positive support is the complete rooted chain plus terminal address
-TTLs; validated-negative support is the chain plus the covering SOA TTL and
-SOA.MINIMUM; an NXDOMAIN without a covering SOA yields no reusable negative
-proof; an explicitly zero or unknown supporting TTL yields no reusable proof
-lease. These are authentication-evidence rules, not the receipt-based address
+There is no cross-entry assurance ranking or best-family selection. Proof is
+valid from the conservative query-start floor (inclusive) until that floor
+plus the minimum required supporting TTL, capped at 86400 seconds (exclusive).
+For a positive, take the minimum over all rooted CNAME links and terminal
+addresses of the requested type. For a validated negative, take the minimum
+over the rooted links, the covering SOA TTL, and SOA.MINIMUM. An NXDOMAIN
+without a covering SOA, or any zero or unknown required TTL, gives no reusable
+proof lease. These are authentication-evidence rules, not the receipt-based address
 rules: no address TTL-0-to-one-second promotion, no refresh-floor reset, and no
 stale-grace authorization for expired proof. Generation is checked before
 assurance: an obsolete query generation fails before any admission check, an
@@ -473,17 +496,18 @@ normally, and serving is never torn down.
 
 ### DNS incidents and corroboration
 
-- **DNS incident notifications:** Track unresolved exchange failures independently for A and AAAA. The first exchange failure for a type starts an incident and emits one warn notification, except during startup, where the startup diagnostics rules govern warning emission. Subsequent failures update its latest reason without logging each retry. A validated positive or negative answer clears that type's exchange-failure incident and emits one info recovery notification with its duration; valid NODATA, including an absent AAAA record for an IPv4-only name, is not a resolution failure. Incident recovery does not imply restoration of eligible addresses or reset the retry backoff for negative answers. Except for NXDOMAIN, an outcome for one type cannot clear an incident for the other. While either type has an incident, emit one error summary per hostname after each 3600-second reporting window. Start the first window when the hostname first enters an incident; do not restart it when the other type fails or recovers. Report an immediate error when a hostname transitions from having eligible bindings to having none, including through retirement or negative-answer eviction. Recovery of eligible bindings emits one info notification. Do not restart the process or change retry scheduling in response to these notifications.
-- **DNS incident summaries:** Include hostname, failing record types, incident start and elapsed duration per type, latest failure reason, last positive-resolution time per type, attempts and exchange failures per type during the reporting window, and per type the eligible address count, entry state (fresh, stale, or retired), and remaining freshness and retirement deadlines. Include the number of distinct tunnels with activity, total forwarded bytes, and new tunnels admitted with stale bindings during that window. Activity means at least one tunnel byte successfully forwarded in either direction; CONNECT response bytes, merely open sockets, buffered reads, and readiness events do not count. Count a tunnel once per window even if it predates the incident, remains open across windows, or closes before the summary. Count payload bytes once on successful writes, not on both reads and writes. Count a stale admission once when a new upstream peer is committed using a stale binding; retries and relay activity are not admissions. On full hostname incident recovery, emit a final summary for the partial window at info level with its actual duration.
+- **DNS incident notifications:** Track exchange failures independently for A and AAAA of each ordinal. The first failure for a family opens an incident and attempts one warning, subject to the startup diagnostics rule. Later failures update its reason without logging each retry. Publication clears that family's exchange-failure incident and attempts one info recovery with its duration; only NXDOMAIN can clear both families. Recovery does not imply restoration of eligible bindings or reset negative retry backoff. Report an immediate error when an ordinal loses its last eligible binding and one info notification when it regains eligible bindings, even if another port on the same hostname remains usable. Notifications never restart the process or alter retry scheduling.
+- **Reporting window:** Keep one window per affected ordinal, starting with its first open incident. While either family has an exchange-failure incident or the ordinal has a sustained-negative incident, attempt one error summary per completed 3600-second window. Opening or closing another incident does not restart the window. When the last incident clears, attempt one final info summary for the partial window with its actual duration.
+- **DNS incident summaries:** Include hostname, failing record types, incident start and elapsed duration per type, latest failure reason, last positive-resolution time per type, attempts and exchange failures per type during the reporting window, and per type the eligible address count, entry state (fresh, stale, or retired), and remaining freshness and retirement deadlines. Include the number of distinct tunnels with activity, total forwarded bytes, and new tunnels admitted with stale bindings during that window. Activity means at least one tunnel byte successfully forwarded in either direction; CONNECT response bytes, merely open sockets, buffered reads, and readiness events do not count. Count a tunnel once per window even if it predates the incident, remains open across windows, or closes before the summary. Count payload bytes once on successful writes, not on both reads and writes. Count a stale admission once when a new upstream peer is committed using a stale binding; retries and relay activity are not admissions.
 - **DNS reporting bounds:** Preallocate incident state for both record types of each configured name, reporting counters and window state per name, and one last-counted window identifier per tunnel slot. Reporting windows use a monotonic clock; rotate window accounting before recording events at or after a boundary, so activity belongs to exactly one window. Reused tunnel slots reset their reporting marker; window identifiers cannot be reused while a live tunnel can retain them. Saturate counters on overflow and report an overflow flag rather than wrapping. Include window start, end, and duration in summaries; coalesce delayed notifications without catch-up bursts, identifying skipped windows rather than merging them into a purported one-hour report. Formatting and enqueueing remain allocation-free, bounded, and nonblocking. Notifications are best-effort under the existing log-drop policy; reset window counters at boundaries even if enqueueing fails, and count dropped notifications.
 
 Track sustained NXDOMAIN separately from exchange failures. Open an incident
-after at least eight validated NXDOMAIN replies for the entry across at least
+after at least eight published NXDOMAIN replies for the entry across at least
 two distinct 3600-second windows. NODATA and exchange failures neither advance
-nor reset the streak. A validated positive in either family resets it and
-closes any open sustained-negative incident. The incident contributes to
-the `sn` monitor level. Valid negatives still clear the applicable ordinary
-exchange-failure incidents.
+nor reset the streak. A published positive in either family resets it and
+closes any open sustained-negative incident. The global `sn` level counts
+affected ordinals; it does not replace their incident summaries. Published
+negatives still clear the applicable ordinary exchange-failure incidents.
 
 When a sustained-negative incident opens and the set has at least two
 resolvers, latch one corroboration request for its ordinal and family.
@@ -495,7 +519,7 @@ unchanged. Apply exactly one of these outcomes:
 
 | Result | Effect |
 | --- | --- |
-| Consistent negative or positive without eligible bindings | Restore the prior active resolver with no degradation change or fact |
+| Valid NXDOMAIN, valid NODATA for the probed family, or positive without an eligible binding | Restore the prior active resolver with no degradation change or `cc` fact. NODATA agrees only that this family has no eligible binding; it does not assert that the hostname does not exist. |
 | Positive with eligible bindings | Record `cc`; advance the prior active resolver by one counted failure and relocate to the next healthy resolver only if the prior resolver is degraded and a healthy alternative exists; arm failback grace if moving to a backup |
 | Exchange failure | Restore the prior active resolver with no degradation change or fact |
 
@@ -595,8 +619,8 @@ These are fixed build-time limits, not optional TOML settings or measured capaci
 | DNS failure retry backoff | 1, 2, 4, 8, 16, then 30 seconds capped |
 | Stale DNS retention after TTL expiry | 259200 seconds (72 hours) |
 | Stale-serving window (new upstream authorization after TTL expiry) | 3600 seconds (1 hour) |
-| DNS incident summary interval | 3600 seconds per affected hostname |
-| DNS reporting storage | 32 name/window states, 64 record-type incident states, 512 tunnel window markers |
+| DNS incident summary interval | 3600 seconds per affected ordinal |
+| DNS reporting storage | 32 ordinal/window states, 64 record-type incident states, 512 tunnel window markers |
 | Preallocated log queue / maximum encoded entry | 256 entries (512 KiB total) / 2 KiB, including framing |
 | Log sink work per scheduling turn | 64 KiB or 16 I/O operations, whichever comes first |
 | Startup resolution window | 90 seconds, absolute; includes DNS TCP establishment |
@@ -629,8 +653,9 @@ detail, and at most 64 retained capture relations. The JA4 baseline has
 512 fixed 36-byte entries (18,432 bytes) and latest changed values add
 32 × 36 bytes, excluding peer and counter metadata. No pacing credit is
 reserved. Enforcement work composes with the 16-op/64 KiB visit limit and the
-256-visit/operation timer recheck. Block All closes at most the fixed slot
-table; it does not allocate work.
+256-visit/operation timer recheck. Only Block All may walk the entire tunnel
+slot table for enforcement; closure does not allocate work. This restriction
+does not apply to shutdown or to the separate bounded DNS assurance scan.
 
 ## Lifecycle
 
@@ -669,9 +694,9 @@ delivery receipt. No fallback sink is used.
 
 ### I. Security & Authorization Invariants
 
-- **The Destination-Binding Invariant:** An upstream tunnel connection may be opened only for an approved CONNECT hostname that is a valid FQDN, not an IPv4/IPv6 literal, on the allowlist entry's TCP port (1 through 65535). At each connection attempt, the destination address must come from a positive entry in Alumina's current DNS cache for that hostname that no later answer has replaced or evicted, must be admissible at the owner clock under the address policy, freshness or permitted stale-serving window, absolute retirement deadline, and the ordinal's DNS assurance requirement. The selected peer remains fixed for that tunnel.
+- **The Destination-Binding Invariant:** An upstream tunnel connection may be opened only for an approved CONNECT hostname that is a valid FQDN, not an IPv4/IPv6 literal, on the allowlist entry's TCP port (1 through 65535). At each connection attempt, the destination address must come from a positive binding in that ordinal's current DNS cache that no later publication has replaced or evicted. It must be admissible at the owner clock under the address policy, freshness or permitted stale-serving window, absolute retirement deadline, and the ordinal's DNS assurance requirement. The selected peer remains fixed for that tunnel.
 - **The Authorization-Before-Forwarding Invariant:** No client tunnel bytes, including ClientHello, are forwarded until the complete ClientHello passes validation and its mandatory SNI contains a valid, nonempty FQDN whose normalized value equals the approved CONNECT hostname's normalized value. No upstream bytes are forwarded before the [forwarding gate](#protocol-contract) opens. Upstream data, EOF, or reset observed through actual I/O while it is closed terminates setup without forwarding or logging upstream bytes. A successful CONNECT response alone does not authorize forwarding in either direction.
-- **The Fail-Closed Invariant:** Malformed or unsupported input, ambiguous identity, DNS failure, and resource exhaustion cannot skip authorization checks or enable permissive fallback. The only DNS-failure tolerance is continued use of an existing positive binding within its explicitly bounded stale-serving window; failures cannot renew authorization or revive replaced, evicted, or retired bindings.
+- **The Fail-Closed Invariant:** Malformed or unsupported input, ambiguous identity, DNS failure, and resource exhaustion cannot skip authorization checks or enable permissive fallback. A failed exchange grants no new authorization. An existing positive binding may be used only while fresh or explicitly stale-servable and still admissible for its ordinal; failure cannot extend its address or proof deadlines or revive a replaced, evicted, or retired binding.
 
 ### II. Memory & Resource Invariants
 
@@ -701,6 +726,11 @@ connection. Plain DNS creates no TLS state. Reusing an established connection
 does not rebuild TLS state or allocate in first-party code. Dependency-internal
 rustls record allocations on established DoT are bounded (approximately
 16–18 KiB per record); they do not authorize any application-path allocation.
+The DNS owner owns fresh state through setup and warm reuse. Failed setup,
+retirement and relocation must not leave reusable failed state or accumulate
+one retired allocation per redial. Closing a socket grants no new heap
+exception. On shutdown close the socket but keep the owner and its retained
+heap until process exit.
 
 ## Tripwire actions, monitoring, and pacing
 
@@ -787,6 +817,12 @@ TLS profile; never silently truncate that input.
 
 ### JA4 change-signal value
 
+Computing a fingerprint does not authorize recording it. Only after the
+complete initial ClientHello passes the profile and its SNI matches the
+authorized CONNECT entry may it seed or change that ordinal's row. A
+malformed or mismatched ClientHello consumes no slot and triggers no
+per-ordinal JA4 action.
+
 | Value relative to the ordinal's row | Retention | Decision |
 | --- | --- | --- |
 | Empty row | Insert first value; count one seed | None |
@@ -826,7 +862,7 @@ The following resolver and JA4 folds are emitted in this order when nonzero:
 | Key | Meaning |
 | --- | --- |
 | `rd` | Passive degradation crossings in either direction |
-| `ss` | Stale-serving level: set on a stale peer admission, clear on fresh admission without marking the monitor dirty |
+| `ss` | Stale admission sets the level and marks the monitor dirty for the regular cadence. Fresh admission clears it without marking the monitor dirty. |
 | `sn` | Number of ordinals with sustained-negative incidents |
 | `dp` | Serving DoT-to-plain relocations; unreachable in validated homogeneous sets, never incremented by a sweep |
 | `pr` | Post-window probe relocations |
@@ -843,12 +879,16 @@ batch; each family has at most three batches and emits only nonzero detail.
 For a nonzero ordinal change count, `d<i>j`, `d<i>v`, and `d<i>p` carry the count,
 the latest 36-character JA4, and its upstream peer as quoted lowercase
 zero-padded bytes (8 hex characters for IPv4, 32 for IPv6).
+For example, with client `192.0.2.10` and upstream `1.1.1.1`, the peer field
+is `"01010101"`. Neither address keys the baseline.
 
 Capture the first detection relation per connection generation: actual slot
 and generation, fact, and any selected effect. An effect never appears
 without its fact. Later relations fold into applicable aggregates; they do
-not replace the first detail. An otherwise uncounted operational early
-upstream observation can appear only in the bounded relation detail.
+not replace the first detail. Within monitor records, an otherwise uncounted
+operational early upstream observation appears only in bounded relation
+detail. The separate [lifecycle warning attempt](#lifecycle) for pre-gate
+data, EOF, or reset still applies; an EOF or reset is not a policy violation.
 Fold before slot close or reuse. A committed summary consumes its capture
 window even if all detail batches are lost. Reserve the summary first; count
 unadmitted detail batches before encoding it, with domain batches taking
@@ -872,17 +912,18 @@ level=info kind=startup_name secs=<n> ordinal=<0..31> name="<full fqdn>" outcome
 level=info kind=startup_final secs=<n> status="<full|degraded|failure|terminated>" allowance=<n> usable=<n> unresolved=<n> exchanges=<n> failed=<n> not_attempted=<n> dropped=<n> names_dropped=<n>
 ```
 
-- Exactly one `startup_name` record is attempted per unresolved name, in ascending allowlist
+- Exactly one `startup_name` record is attempted per unresolved ordinal, in ascending allowlist
   ordinal order, before the summary. `name` is the full validated unresolved FQDN, at most
   253 bytes, and is never truncated or elided; `ordinal` is the same 0-based allowlist
   ordinal carried elsewhere in logs; `reason` appears only for the `failed` and
-  `not_attempted` outcomes. Resolved names are never emitted.
+  `not_attempted` outcomes. No record is attempted for a usable ordinal,
+  even if another port on the same hostname is unresolved.
 - The summary embeds no names, so its field set is fixed and it fits its slot for any counter
-  values, including `u64::MAX`. Attempt it last as a reserved record, even if all per-name attempts were
+  values, including `u64::MAX`. Attempt it last as a reserved record, even if all per-entry attempts were
   dropped. Enqueue success is not a delivery guarantee.
-- A per-name attempt that cannot be enqueued — full queue or encode overflow — is dropped
+- A per-entry attempt that cannot be enqueued — full queue or encode overflow — is dropped
   whole and increments the shared whole-record drop counter exactly once. `names_dropped`
-  reports how many of those failures were per-name attempts: it is a subset of the summary's
+  reports how many of those failures were per-entry attempts: it is a subset of the summary's
   cumulative `dropped`, and the two are never summed. Counting, never truncation, remains the
   only overflow response.
 
@@ -984,9 +1025,10 @@ The expiry wake joins the existing slot, DNS, log, refresh and shutdown waits
 in the single poll. After the poll, SIGTERM is handled first and a fresh actual
 owner `Instant` drives one regular observation fold. A retained Trusted proof
 becoming time-invalid is observed even if current grade stays Trusted. Normal
-expiry, a whole-record drop or an ordinary observation fault does not itself
-close an established tunnel, change admission, or terminate serving; later new
-peer decisions continue to check current proof against the configured minimum.
+observation of expiry, a whole-record drop or an ordinary observation fault
+does not itself change policy or terminate serving. Actual proof expiry
+prevents the next strong dial from using that proof even if the record is
+dropped; it does not close an established tunnel.
 The marker and saturating sequence advance before one bounded enqueue attempt,
 including a drop, with no retry. A regular-observation fault instead attempts
 the existing auxiliary `dns_assurance_fault` with `phase=expiry` and does not
@@ -1009,14 +1051,26 @@ timer framework, endpoint, or post-boot first-party allocation seam is added.
 
 ## Verification requirements
 
-- **Protocol and DNS:** Verify TLS 1.3-only acceptance, TLS 1.2 fallback and ECH rejection, fragmented ClientHello handling, DNS response binding, CNAME provenance, startup resolution failure, bounded stale retention on refresh failure, negative-answer eviction, and obsolete-result isolation. Check refresh scheduling at 0, 1, 4, 5, 6, 29, 30, 31, 299, 300, 301, 899, 900, and 901 seconds and at the earliest supporting CNAME/address TTL. Check that the zero-TTL exception gives one second of freshness and no stale permission or proof, and that large received TTLs do not exceed the fixed cache cap. Verify capped retry backoff, independent A/AAAA recovery, continued retries after retirement, and automatic recovery from a validated positive answer. Check admission immediately before, at, and after retirement, including delayed timer processing and retries between connection attempts. Replace, evict, and retire entries between connection attempts; later attempts must use only current entries, and each family must stop at its current address count. Confirm failures and client activity cannot extend deadlines, negative answers bypass grace, and established tunnels are unaffected. Exercise malformed input and exact byte/count boundaries with focused tests: CONNECT head length, header lines and CRLF, and ClientHello first-record, handshake, extension/version and signature limits. Before serving qualification, run actual fuzz loops for CONNECT parsing, ClientHello inspection, DNS wire parsing and log-record encoding; scaffold-only harnesses do not count. Verify address eligibility with boundary vectors for every listed IPv4 and IPv6 range (first, last, and adjacent addresses), including `64:ff9b::a9fe:a9fe`, `::ffff:10.0.0.1`, `::10.0.0.1`, `2002:a9fe:a9fe::1`, and a Teredo address encoding a private IPv4 address; all must be rejected, while native global addresses on either side of each boundary must be accepted. Verify independent A/AAAA due times and retry state, except for NXDOMAIN. Exercise simultaneous due entries, a timeout followed by service of another due entry, and repeated failures across the full allowlist. Confirm transport contention does not cause starvation, duplicate pending work, or extension of cache retirement deadlines.
+- **Protocol and DNS:** Verify TLS 1.3-only acceptance, TLS 1.2 fallback and ECH rejection, fragmented ClientHello handling, DNS response binding, CNAME provenance, startup resolution failure, bounded stale retention on refresh failure, negative-answer eviction, and obsolete-result isolation. Check refresh scheduling at 0, 1, 4, 5, 6, 29, 30, 31, 299, 300, 301, 899, 900, and 901 seconds and at the earliest supporting CNAME/address TTL. Check that the zero-TTL exception gives one second of freshness and no stale permission or proof, and that large received TTLs do not exceed the fixed cache cap. Verify capped retry backoff, independent A/AAAA recovery, continued retries after retirement, and automatic recovery from a validated positive answer. Check admission immediately before, at, and after retirement, including delayed timer processing and retries between connection attempts. Replace, evict, and retire entries between connection attempts; later attempts must use only current entries, and each family must stop at its current address count. Confirm failures and client activity cannot extend deadlines, published negatives bypass grace, and established tunnels are unaffected. Exercise malformed input and exact byte/count boundaries with focused tests: CONNECT head length, header lines and CRLF, and ClientHello first-record, handshake, extension/version and signature limits. Before serving qualification, run actual fuzz loops for CONNECT parsing, ClientHello inspection, DNS wire parsing and log-record encoding; scaffold-only harnesses do not count. Verify address eligibility with boundary vectors for every listed IPv4 and IPv6 range (first, last, and adjacent addresses), including `64:ff9b::a9fe:a9fe`, `::ffff:10.0.0.1`, `::10.0.0.1`, `2002:a9fe:a9fe::1`, and a Teredo address encoding a private IPv4 address; all must be rejected, while native global addresses on either side of each boundary must be accepted. Verify independent A/AAAA due times and retry state except on NXDOMAIN publication. Exercise simultaneous due entries, a timeout followed by service of another due entry, and repeated failures across the full allowlist. Confirm transport contention does not cause starvation, duplicate pending work, or extension of cache retirement deadlines.
 - **TLS forwarding gate:** Deterministically exercise data, EOF, and reset observed before gate opening: after the `200`, between ClientHello fragments, after validation, and during partial upstream writes. Check both forwarding barriers, `WouldBlock`, spurious and combined readable/writable readiness, and gate opening before the next upstream read. Do not reject fast responses first observed after opening as early activity. Verify interoperability with TLS 1.3 endpoints for ordinary handshakes, fragmentation, HelloRetryRequest, and fatal alerts.
 - **Lifecycle deadlines:** Check each timer's start, end, and reset events immediately before, at, and after expiry, including delayed timer handling and overlapping deadlines. Exercise connect retries clipped to setup, gate opening at expiry, idle resets by writes in either direction but not reads or readiness, and second EOF/SIGTERM without extension. Verify normal draining and deadline-forced closure with buffered bytes remaining.
-- **DNS classification:** Exercise direct and complete CNAME positive answers, self-zone and explicitly declared cross-suffix targets, unrelated-zone rejection, and wrong-family records, eight-link acceptance, nine-link rejection, loops, conflicting CNAME targets, CNAME/address coexistence, and answer-section provenance. Check direct and CNAME-terminal NXDOMAIN/NODATA with AA both clear and set; NXDOMAIN with or without SOA must evict both types, update both schedules, and clear both incidents, while NODATA requires a valid covering SOA and evicts only the queried type. Reject malformed or contradictory negatives, ambiguous or non-covering SOAs, referrals, incomplete chains, empty NOERROR without SOA, and answer-section DNAME including synthesized CNAME responses. Verify SOA TTL/MINIMUM scheduling at the fixed bounds, immediate eviction despite positive stale grace, zero-cacheable-binding replacement, and no revival after negative TTL expiry or obsolete work. No classification may trigger CNAME follow-up or endpoint substitution; corroboration is the separate isolated incident probe. Test pointer loops, self and forward pointers, reserved label types, label and name length limits, RDLENGTH mismatches, trailing bytes, and QDCOUNT other than 1.
-- **DNS observability:** Verify first-failure warnings, hourly per-hostname error summaries, independent A/AAAA incident recovery except NXDOMAIN clearing both, immediate no-eligible-binding notifications, no stale-use or per-type retirement notifications, and final partial-window summaries. Confirm valid NODATA does not start an exchange-failure incident. Exercise tunnels established before an incident, multiple writes and both directions in one window, activity across window boundaries, closed and reused slots, stale admissions, and exact-once forwarded-byte accounting. Verify delayed and skipped reporting windows, counter saturation, log-drop accounting, and continued DNS/deadline progress when the log sink is stalled. Reporting must not extend authorization or alter retry scheduling.
+- **DNS classification:** Exercise direct and complete CNAME positive answers, self-zone and explicitly declared cross-suffix targets, unrelated-zone rejection, and wrong-family records, eight-link acceptance, nine-link rejection, loops, conflicting CNAME targets, CNAME/address coexistence, and answer-section provenance. Check direct and CNAME-terminal NXDOMAIN/NODATA with AA both clear and set; NODATA requires a valid covering SOA and evicts only the queried type on publication. Reject malformed or contradictory negatives, ambiguous or non-covering SOAs, referrals, incomplete chains, empty NOERROR without SOA, and answer-section DNAME including synthesized CNAME responses. Verify SOA TTL/MINIMUM scheduling at the fixed bounds, immediate eviction despite positive stale grace, zero-cacheable-binding replacement, and no revival after negative TTL expiry or obsolete work. No classification may trigger CNAME follow-up or endpoint substitution; corroboration is the separate isolated incident probe. Test pointer loops, self and forward pointers, reserved label types, label and name length limits, RDLENGTH mismatches, trailing bytes, and QDCOUNT other than 1.
+- **NXDOMAIN publication:** Seed both families for the same hostname on two
+  ports, one `resolver_trusted` and one `delegated_dnssec`. A current SOA-less
+  NXDOMAIN for the trusted ordinal evicts only its two bindings, backs off
+  both refreshes and clears both exchange-failure incidents. The same reply
+  to the strong ordinal's own query is `insufficient_assurance` even with
+  AD=1: only the queried family's failure accounting advances; existing
+  bindings and deadlines stand. Repeat with sufficient current proof and a
+  covering SOA: both families of the queried ordinal are evicted and use the
+  SOA-based refresh schedule. In each case advance just one family's current
+  generation after query start, testing each family in turn: expect `Superseded`,
+  not success or a counted failure. Check the next dial against the current
+  cache; established tunnels keep their peers.
+- **DNS observability:** Verify first-failure warnings, hourly per-ordinal error summaries, independent A/AAAA incident recovery except when published NXDOMAIN clears both for one ordinal, immediate no-eligible-binding notifications, no stale-use or per-type retirement notifications, and final partial-window summaries. Confirm published NODATA does not start an exchange-failure incident. Exercise tunnels established before an incident, multiple writes and both directions in one window, activity across window boundaries, closed and reused slots, stale admissions, and exact-once forwarded-byte accounting. Verify delayed and skipped reporting windows, counter saturation, log-drop accounting, and continued DNS/deadline progress when the log sink is stalled. Reporting must not extend authorization or alter retry scheduling.
 - **Resource profile:** Verify the 16384-byte configuration boundary, the 128 MiB traffic-buffer allocation, bounded queues and timers, allocation-free operation, deadline enforcement, and preservation of buffered bytes across setup and relay. Use allocator instrumentation and dependency checks to verify that startup DNS resolution, serving, background refresh, logging, and shutdown honor the first-party zero-allocation invariant, its sole fresh-DoT exception, and the dependency-internal DoT record seam. Report process and kernel memory separately from the traffic-buffer budget.
 - **Logging:** Verify queue and encoded-entry boundaries, escaped text, whole-record drops and accounting, threshold transitions, and one enqueue attempt per rejection. Verify that the per-name unresolved-name records and the final startup summary result fit the encoded-entry limit for valid configurations, including framing, with exactly one attempt per unresolved entry at its full untruncated name length and the summary's dropped-name count accounting for per-name records that could not be enqueued. Exercise partial writes, backpressure, and a stalled sink; enforce the sink work budget while tunnel I/O, DNS, and deadlines continue. Formatting and delivery must remain allocation-free.
-- **Startup readiness:** Verify a missing allowance fails configuration validation, integer/type/range validation, zero requiring all hostnames to be usable, and every valid allowlist requiring at least one usable hostname. An empty allowlist must fail configuration validation before DNS queries or listener creation. Exercise all-ready early startup, exact-allowance degraded startup at the deadline, allowance-exceeded exit with status 75, configuration failure with status 78, not-yet-attempted names, NXDOMAIN counted against the allowance, eviction before readiness, and independent A/AAAA outcomes. Check responses immediately before, at, and after the 90-second deadline, delayed timer delivery, DNS TCP establishment inside the exchange budget, cancellation and obsolete-work isolation, and no extension from progress or retries. Verify degraded-result diagnostics, serving-mode incident/window handover, `502` for unavailable names, automatic background recovery, and that DNS post-decision probes do not stand in for upstream endpoint reachability checks. Verify that failures across multiple names and record types produce exactly one startup warning enqueue attempt, while preserving independent incident state and latest reasons. Confirm that serving begins without replaying suppressed warnings and that subsequent new incidents receive normal per-type warnings. Runtime loss of a binding must not reapply the startup allowance or enable permissive fallback.
+- **Startup readiness:** Verify a missing allowance fails configuration validation, integer/type/range validation, zero requiring all ordinals to be usable, and every valid allowlist requiring at least one usable ordinal. An empty allowlist must fail configuration validation before DNS queries or listener creation. Exercise all-ready early startup, exact-allowance degraded startup at the deadline, allowance-exceeded exit with status 75, configuration failure with status 78, not-yet-attempted entries, an ordinal unresolved after published NXDOMAIN counting against the allowance, eviction before readiness, and independent A/AAAA outcomes. Check responses immediately before, at, and after the 90-second deadline, delayed timer delivery, DNS TCP establishment inside the exchange budget, cancellation and obsolete-work isolation, and no extension from progress or retries. Verify degraded-result diagnostics, serving-mode incident/window handover, `502` for unavailable entries, automatic background recovery, and that DNS post-decision probes do not stand in for upstream endpoint reachability checks. Verify that failures across multiple entries and record types produce exactly one startup warning enqueue attempt, while preserving independent incident state and latest reasons. Confirm that serving begins without replaying suppressed warnings and that subsequent new incidents receive normal per-type warnings. Runtime loss of a binding must not reapply the startup allowance or enable permissive fallback.
 - **Deployment confinement:** Demonstrate successful approved third-party calls through the private proxy endpoint and rejection of unapproved CONNECT hostnames. From the application runtime, verify direct connections to approved and unapproved third-party addresses are denied, including IPv4, IPv6 where available, alternate HTTPS ports, UDP/QUIC, private routes, provider-managed paths, and alternate proxies or relays. Exercise clients that ignore proxy settings, proxy-bypass configuration, and proxy unavailability; none may obtain direct egress. Confirm the workload cannot alter proxy or confinement controls, unauthorized sources cannot reach the listener, and clients retain upstream certificate verification. Repeat these checks when networking, client libraries, or permitted dependencies change; this is deployment verification, not a property Alumina can establish internally.
 - **Initial deployment:** Demonstrate TCP DNS resolution and end-to-end CONNECT ingress on the selected Cloud Run worker-pool deployment. Qualify complete direct, CNAME, and negative recursive responses for the intended third-party allowlist against the configured resolver, including original CONNECT/SNI preservation. Measure network startup delays against the fixed 90-second DNS budget; verify the chosen allowance and operator-controlled restart policy without automatic timeout extensions. Demonstrate an operator-owned CONNECT plus authenticated TLS check through Alumina for deployment reachability assurance. Compatibility failure requires an explicit deployment or design revision, never automatic protocol or resolver fallback; add bounded follow-up queries only through an explicit revision justified by observed necessary compatibility gaps.
 - **Runtime surface and deployment prerequisites:** Verify that startup fails as root, with nonempty effective, permitted, or ambient capability sets, or without `no_new_privs`. Verify that the running process has exactly one listening socket and no other inbound interface. Verify that SIGTERM performs bounded shutdown and that catchable administrative signals cannot reload configuration or change policy. Verify that the image contains only the specified files.
@@ -1032,6 +1086,12 @@ timer framework, endpoint, or post-boot first-party allocation seam is added.
 - **DNS assurance:** Verify required per-entry tokens and strict-pin/recursive
   policy prerequisites, origin and AD distinctions, TTL and proof expiry
   boundaries, generation-before-assurance checks, and atomic refusals.
+  For a query starting at second 100, a positive received at 102 with
+  supporting TTLs 30 and 10 has proof on `[100,110)` and address freshness
+  until 112. At 110 a strong dial cannot use that proof, even if the expiry
+  observation was lost. With two ports on one name and only one usable at
+  the startup deadline, allowance one gives `usable=1`, `unresolved=1`, one
+  `startup_name` attempt, and two boot `dns_assurance` attempts.
   Check admission at startup and every actual dial or retry without tearing
   down established tunnels. Check boot, before/after, idle expiry, observer
   and wake-planning faults, and sequence advancement on failed enqueue.
@@ -1065,8 +1125,10 @@ Unpinned DoT fails against the empty root store. Before it can provide a
 working resolver, review the candidate trust-anchor bundle, provenance and
 update cadence, and define the chain and hostname verification contract.
 Strictly pinned entries keep their existing validation. A leaf key can rotate
-on the resolver operator's schedule; an unpinned placeholder is not a working
-backup.
+on the resolver operator's schedule. If an operator retains an inert unpinned
+placeholder, place it last so it does not spend the startup budget ahead of
+usable resolvers. This is placement guidance, not a parser rejection or a
+working fallback.
 
 ### Tarpit
 
