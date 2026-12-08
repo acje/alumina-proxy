@@ -731,6 +731,43 @@ fn handshake_claim_exactly_at_bound_is_not_length_rejected() {
 }
 
 #[test]
+fn handshake_length_is_decided_within_an_incomplete_first_record() {
+    for (total, expected) in [
+        (16_384_usize, Ok(HelloParseStep::NeedMore)),
+        (
+            16_385,
+            Err(ClientHelloError::HandshakeTooLarge { got: 16_385 }),
+        ),
+    ] {
+        let [_, hi, mid, lo] = u32::try_from(total - 4).unwrap().to_be_bytes();
+        let prefix = [
+            CONTENT_HANDSHAKE,
+            3,
+            1,
+            0,
+            32,
+            HANDSHAKE_CLIENT_HELLO,
+            hi,
+            mid,
+            lo,
+        ];
+        for split in 0..prefix.len() {
+            let mut inspector = ClientHelloInspector::new();
+            assert_eq!(
+                inspector.feed(&prefix[..split]),
+                Ok(HelloParseStep::NeedMore)
+            );
+            assert_eq!(
+                inspector.feed(&prefix[split..]),
+                expected,
+                "split {split}, total {total}"
+            );
+            assert!(inspector.hello().is_none());
+        }
+    }
+}
+
+#[test]
 fn rejects_zero_length_handshake_record_between_fragments() {
     let msg = hello_msg(TLS12, &[TLS13], &["sub.example.org"], false);
     let mut split = record(&msg[5..5 + 12]);

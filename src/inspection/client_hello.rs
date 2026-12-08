@@ -510,19 +510,27 @@ impl ClientHelloInspector {
     /// message (4-byte header plus body) is captured, with the stream byte
     /// count consumed to the end of that message.
     fn scan_available(&mut self) -> Result<Option<(usize, usize)>, ClientHelloError> {
+        let buf = &self.buf[..self.len];
         loop {
-            let Some((rec_end, rlen)) = scan_record_header(&self.buf, self.scan_pos, self.len)?
-            else {
+            let Some((rec_end, rlen)) = scan_record_header(buf, self.scan_pos)? else {
                 return Ok(None);
             };
+            let payload = self.scan_pos + 5;
+            if rec_end > buf.len() {
+                if self.scan_pos == 0
+                    && let [HANDSHAKE_CLIENT_HELLO, hi, mid, lo, ..] = &buf[payload..]
+                {
+                    checked_handshake_body_len(*hi, *mid, *lo)?;
+                }
+                return Ok(None);
+            }
             if self.flat == 0 && rlen < 4 {
                 return Err(ClientHelloError::TruncatedHandshake);
             }
             if self.flat + rlen > MAX_CLIENT_HELLO {
                 return Err(ClientHelloError::TooLarge);
             }
-            let payload = self.scan_pos + 5;
-            self.scratch[self.flat..self.flat + rlen].copy_from_slice(&self.buf[payload..rec_end]);
+            self.scratch[self.flat..self.flat + rlen].copy_from_slice(&buf[payload..rec_end]);
             self.flat += rlen;
             self.scan_pos = rec_end;
             if let Some(complete) = self.completed_handshake()? {
@@ -540,18 +548,23 @@ impl ClientHelloInspector {
                 handshake_type: self.scratch[0],
             });
         }
-        let msg_len = (usize::from(self.scratch[1]) << 16)
-            | (usize::from(self.scratch[2]) << 8)
-            | usize::from(self.scratch[3]);
+        let msg_len =
+            checked_handshake_body_len(self.scratch[1], self.scratch[2], self.scratch[3])?;
         let need = 4 + msg_len;
-        if need > MAX_HANDSHAKE_LEN {
-            return Err(ClientHelloError::HandshakeTooLarge { got: need });
-        }
         if self.flat >= need {
             return Ok(Some((msg_len, self.scan_pos + need - self.flat)));
         }
         Ok(None)
     }
+}
+
+fn checked_handshake_body_len(hi: u8, mid: u8, lo: u8) -> Result<usize, ClientHelloError> {
+    let len = (usize::from(hi) << 16) | (usize::from(mid) << 8) | usize::from(lo);
+    let total = 4 + len;
+    if total > MAX_HANDSHAKE_LEN {
+        return Err(ClientHelloError::HandshakeTooLarge { got: total });
+    }
+    Ok(len)
 }
 
 const fn is_initial_record_version(version: u16) -> bool {
@@ -568,19 +581,15 @@ const fn check_record_payload(rlen: usize) -> Result<(), ClientHelloError> {
     Ok(())
 }
 
-fn scan_record_header(
-    buf: &[u8],
-    pos: usize,
-    len: usize,
-) -> Result<Option<(usize, usize)>, ClientHelloError> {
-    if pos >= len {
+fn scan_record_header(buf: &[u8], pos: usize) -> Result<Option<(usize, usize)>, ClientHelloError> {
+    if pos >= buf.len() {
         return Ok(None);
     }
     let content_type = buf[pos];
     if content_type & 0x80 != 0 {
         return Err(ClientHelloError::Sslv2Framing);
     }
-    if pos + 5 > len {
+    if pos + 5 > buf.len() {
         return Ok(None);
     }
     if content_type != CONTENT_HANDSHAKE {
@@ -594,11 +603,7 @@ fn scan_record_header(
     }
     let rlen = usize::from(u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]));
     check_record_payload(rlen)?;
-    let rec_end = pos + 5 + rlen;
-    if rec_end > len {
-        return Ok(None);
-    }
-    Ok(Some((rec_end, rlen)))
+    Ok(Some((pos + 5 + rlen, rlen)))
 }
 
 fn u16_at(buf: &[u8], at: usize) -> Result<u16, ClientHelloError> {
