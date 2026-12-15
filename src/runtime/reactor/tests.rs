@@ -7809,7 +7809,7 @@ mod enforcement {
         });
     }
 
-    fn blocked_pair_config(port: u16) -> crate::config::Config {
+    pub(super) fn blocked_pair_config(port: u16) -> crate::config::Config {
         let doc = format!(
             "listen = \"127.0.0.1:{port}\"\nstartup_unresolved_allowance = 0\nresolver = [\"1.1.1.1\"]\n[any_illegal]\nconnect_parse = {{ action = \"block\", scope = \"connection\" }}\nhost_not_allowlisted = {{ action = \"block\", scope = \"all\" }}\ntls_profile = {{ action = \"block\", scope = \"all\" }}\nech = {{ action = \"block\", scope = \"connection\" }}\n[allowed_fqdn.\"a.example:443\"]\nearly_data = {{ action = \"notify\", scope = \"connection\" }}\nja4 = {{ action = \"block\", scope = \"fqdn\" }}\ndns_assurance = \"resolver_trusted\"\n[allowed_fqdn.\"a.example:8443\"]\nearly_data = {{ action = \"notify\", scope = \"connection\" }}\nja4 = {{ action = \"block\", scope = \"fqdn\" }}\ndns_assurance = \"resolver_trusted\"\n"
         );
@@ -10700,53 +10700,100 @@ mod ja4_baseline {
 
     #[test]
     fn ja4_block_domain_closes_triggering_and_same_ordinal_slots() {
-        let port = ephemeral_port();
-        let cfg = cfg_ja4_block(port, "fqdn");
-        with_serving_stack_cfg(port, cfg, move |serving| {
-            let host = ApprovedHostname::normalize(b"sub.example.org").expect("normalize");
-            let ordinal = serving
+        let cfg = enforcement::blocked_pair_config(1).with_kernel_assigned_test_listener();
+        with_serving_stack_cfg(0, cfg, |serving| {
+            let port = serving
+                .listener
+                .as_ref()
+                .expect("proxy listener")
+                .local_addr()
+                .expect("proxy listener address")
+                .port();
+            let host = ApprovedHostname::normalize(b"a.example").expect("normalize");
+            let blocked = serving
                 .storage()
                 .ordinal_for_pair(&host, 443)
-                .expect("ordinal");
-            let wire_a = hello_wire(b"sub.example.org", false);
-            seed_full_ja4_set(serving, ordinal, &wire_a);
-
+                .expect("blocked destination ordinal");
+            let sibling = serving
+                .storage()
+                .ordinal_for_pair(&host, 8443)
+                .expect("same-host different-port ordinal");
+            assert_ne!(
+                blocked, sibling,
+                "the two configured pairs must be distinct"
+            );
+            let mut peers = Vec::new();
+            for (index, (destination, ordinal)) in [(443, blocked), (443, blocked), (8443, sibling)]
+                .into_iter()
+                .enumerate()
             {
-                let sibling = &mut serving.slots[1];
-                sibling.approved = Some(host);
-                sibling.report_name = Some(ordinal.get());
-                sibling.stage = SlotStage::Relay;
+                let client = connect(port);
+                pump_until_seats(serving, index + 1, "admit each selective-block client");
+                let (sink, upstream) = sink_pair();
+                wait_upstream_connected(&upstream);
+                let slot = &mut serving.slots[index];
+                let handle = slot.handle.take().expect("admitted setup handle");
+                assert_eq!(
+                    slot.client
+                        .as_ref()
+                        .expect("admitted client socket")
+                        .peer_addr()
+                        .expect("admitted peer address"),
+                    client.local_addr().expect("client address"),
+                    "slot {index} must own its admitted peer"
+                );
+                slot.upstream = Some(upstream);
+                slot.approved = Some(host);
+                slot.approved_port = destination;
+                slot.report_name = Some(ordinal.get());
+                open_relay(serving, index);
+                serving.slots[index].tunnel = Some(serving.storage_mut().finish_setup(handle));
+                peers.push((client, sink));
             }
-
-            let wire_b = hello_wire_ext(
-                b"sub.example.org",
-                false,
-                &[(0x0010, &[0x00, 0x03, 0x02, 0x68, 0x32])],
-            );
-            serving.slots[0].reset();
-            serving.slots[0].dest_ip = Some(NumericAddr::V4(Ipv4Addr::from([203, 0, 113, 1])));
-            drive_hello(serving, &wire_b, "sub.example.org");
-
-            assert!(
-                matches!(serving.slots[0].stage, SlotStage::Idle),
-                "a Block Domain decision must terminate the triggering connection"
-            );
-            assert!(
-                serving.slots[0].handle.is_none(),
-                "the offending slot must release its admission handle"
-            );
-            assert!(
-                matches!(serving.slots[1].stage, SlotStage::Idle),
-                "a Block Domain decision must also terminate a concurrent same-ordinal flow"
-            );
-            assert!(
-                serving.slots[1].handle.is_none(),
-                "the same-ordinal sibling must release its admission handle"
-            );
             assert_eq!(
                 serving.storage().occupied(),
-                0,
-                "every same-ordinal slot must stay released"
+                3,
+                "all three relay seats are live"
+            );
+            assert_eq!(
+                serving.project_tripwire(0, Violation::Ja4Change { ordinal: blocked }),
+                Effect::Block {
+                    scope: Scope::Domain
+                },
+                "the JA4 change must select Block FQDN"
+            );
+            for (client, sink) in &mut peers[..2] {
+                for stream in [client, sink] {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("closure timeout");
+                    assert_eq!(
+                        stream.read(&mut [0]).expect("read closure"),
+                        0,
+                        "blocked relay peer must see EOF"
+                    );
+                }
+            }
+            assert_eq!(
+                serving.storage().occupied(),
+                1,
+                "only the live same-host different-port relay may retain its seat"
+            );
+            let (client, sink) = &mut peers[2];
+            client
+                .write_all(b"alive")
+                .expect("write to the surviving client");
+            wait_readable(
+                serving.slots[2].client.as_ref().expect("sibling client"),
+                "sibling client payload",
+            );
+            serving
+                .client_readable(2)
+                .expect("relay surviving client payload");
+            assert_eq!(
+                read_until(sink, b"alive"),
+                b"alive",
+                "the surviving relay must still forward"
             );
         });
     }

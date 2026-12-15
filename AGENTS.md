@@ -67,7 +67,7 @@ because one side "wins".
 ## Rules
 
 - `docs/alumina-proxy.md` is the sole, byte-canonical governing
-  specification (sha256 `f1e0d415b3e469d595e6078a92f805650c7eaf2ea79482e3e67900ebc76276dd`) and is byte-frozen by default.
+  specification (sha256 `efdc3b9bc8bff9c9442e14a1731cc69e9b62bf74321806490afb44a7a510ea89`) and is byte-frozen by default.
   Only an explicitly user-authorized, scoped governance amendment may change
   it. That increment must update the spec, this digest pin, code and tests
   together, pass required independent source and governance

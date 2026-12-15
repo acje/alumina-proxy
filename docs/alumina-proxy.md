@@ -692,9 +692,11 @@ detail, and at most 64 retained capture relations. The JA4 baseline has
 512 fixed 36-byte entries (18,432 bytes) and latest changed values add
 32 × 36 bytes, excluding peer and counter metadata. No pacing credit is
 reserved. Enforcement work composes with the 16-op/64 KiB visit limit and the
-256-visit/operation timer recheck. Only Block All may walk the entire tunnel
-slot table for enforcement; closure does not allocate work. This restriction
-does not apply to shutdown or to the separate bounded DNS assurance scan.
+256-visit/operation timer recheck. Only Block All and Block FQDN may walk the
+entire fixed tunnel slot table for enforcement. Each walk examines at most
+512 slots. Block FQDN may physically close only slots for the blocked
+destination ordinal. Closure does not allocate work. This restriction does
+not apply to shutdown or to the separate bounded DNS assurance scan.
 
 ## Lifecycle
 
