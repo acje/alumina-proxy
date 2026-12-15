@@ -406,6 +406,58 @@ fn reopened_incident_reports_only_the_family_that_is_actually_failing() {
 }
 
 #[test]
+fn first_family_failure_belongs_to_the_window_it_opens_in() {
+    for changed_at in [1000 + W, 1001 + W] {
+        let mut rep = IncidentReport::new();
+        let a = Some((1000, "timeout", Some(0)));
+        let a_updated = Some((1000, "connect", Some(2)));
+        let aaaa = Some((changed_at, "receive", Some(1)));
+        rep.note_incident_open(0, 1000, [a, None]);
+        rep.note_exchange_attempt(0, Family::Aaaa, 999 + W);
+        rep.note_incident_open(0, changed_at, [a_updated, aaaa]);
+        rep.note_exchange_failure(0, Family::Aaaa, changed_at, "receive", Some(1));
+
+        let old = rep.take_pending_summary(0).expect("closed hourly window");
+        assert_eq!(
+            (old.window_start, old.window_end),
+            (1000, 4600),
+            "first hour"
+        );
+        assert_eq!(
+            old.incident,
+            [a_updated, None],
+            "old window keeps A update, never future AAAA"
+        );
+        assert_eq!(old.per_type[1].attempts.value, 1, "old-window AAAA attempt");
+        assert_eq!(
+            old.per_type[1].failures.value, 0,
+            "no old-window AAAA failure"
+        );
+        let new = rep
+            .close_window(0, 4620)
+            .expect("last recovery closes partial");
+        assert_eq!(
+            (new.window_start, new.window_end),
+            (4600, 4620),
+            "final partial"
+        );
+        assert_eq!(
+            new.incident,
+            [a_updated, aaaa],
+            "new window keeps both incident identities"
+        );
+        assert_eq!(
+            new.per_type[1].failures.value, 1,
+            "first AAAA failure counted in new window"
+        );
+        assert_eq!(
+            new.per_type[1].attempts.value, 0,
+            "no attempt carried across boundary"
+        );
+    }
+}
+
+#[test]
 fn recorded_family_stays_recorded_while_the_window_is_open() {
     let mut rep = IncidentReport::new();
     rep.note_incident_open(0, 1000, [Some((1000, "connect", Some(0))), None]);

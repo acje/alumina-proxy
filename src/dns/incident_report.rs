@@ -188,11 +188,20 @@ impl NameReport {
     /// coalesces skipped windows into one snapshot with a `skipped` count
     /// rather than emitting a catch-up burst (§Configuration & DNS).
     fn rotate_if_due(&mut self, now: u64) {
-        if !self.window_open || now < self.window_start + REPORT_WINDOW_SECS {
+        self.rotate_with_incidents(now, [None, None]);
+    }
+
+    fn rotate_with_incidents(&mut self, now: u64, incident: [IncidentSnapshot; 2]) {
+        let elapsed = now.saturating_sub(self.window_start) / REPORT_WINDOW_SECS;
+        if !self.window_open || elapsed == 0 {
             return;
         }
-        let elapsed = (now - self.window_start) / REPORT_WINDOW_SECS;
         let end = self.window_start + elapsed * REPORT_WINDOW_SECS;
+        for (saved, observed) in self.incident.iter_mut().zip(incident) {
+            if observed.is_some_and(|(opened_at, _, _)| opened_at < end) {
+                *saved = observed;
+            }
+        }
         self.pending = Some(self.capture(self.window_start, end, elapsed - 1));
         self.window_start = end;
         self.reset_window_counters();
@@ -312,32 +321,32 @@ impl IncidentReport {
 
     /// Opens the reporting window for `name` when it first enters an incident:
     /// the first window starts at `now` and per-window counters reset. A
-    /// window already open is a no-op — the window is never restarted when the
+    /// window already open is never restarted when the
     /// other type fails or recovers (§Configuration & DNS). The passed
     /// per-family incident snapshot (from the schedule) refreshes the sticky
     /// window snapshot: families currently open are recorded with their
-    /// `opened_at`, latest reason, and paired captured origin, and a family
-    /// already recorded is never cleared, so a recovery mid-window does not
-    /// erase the window's incident activity.
-    pub(crate) const fn note_incident_open(
+    /// `opened_at`, latest reason, and paired captured origin. At rotation,
+    /// only families opened before the captured end can refresh that capture.
+    /// A recovery mid-window does not erase the window's incident activity.
+    pub(crate) fn note_incident_open(
         &mut self,
         name: usize,
         now: u64,
         incident: [IncidentSnapshot; 2],
     ) {
         let nr = &mut self.names[name];
-        if let Some((opened_at, reason, origin)) = incident[0] {
-            nr.incident[0] = Some((opened_at, reason, origin));
-        }
-        if let Some((opened_at, reason, origin)) = incident[1] {
-            nr.incident[1] = Some((opened_at, reason, origin));
-        }
         if nr.window_open {
-            return;
+            nr.rotate_with_incidents(now, incident);
+        } else {
+            nr.window_open = true;
+            nr.window_start = now;
+            nr.reset_window_counters();
         }
-        nr.window_open = true;
-        nr.window_start = now;
-        nr.reset_window_counters();
+        for (saved, observed) in nr.incident.iter_mut().zip(incident) {
+            if observed.is_some() {
+                *saved = observed;
+            }
+        }
     }
 
     /// Records one exchange attempt for `name` and `family`. Rotation precedes
