@@ -67,11 +67,18 @@ impl ServingLoop {
 
     pub(super) fn reject_hello(&mut self, index: usize, reason: HelloRejectReason) {
         self.slots[index].gate.on_hello_rejected();
+        let client = self.slots[index]
+            .client
+            .as_ref()
+            .and_then(|c| c.peer_addr().ok());
+        let hostname = self.slots[index].approved;
         self.any_illegal(index, AnyIllegalCause::from_hello_reject(reason));
-        self.emit_reject(
-            index,
+        let secs = self.storage.cache_secs(Instant::now());
+        self.storage.logs_mut().reject(
+            secs,
             RejectReason::TlsValidation,
-            self.slots[index].approved,
+            client,
+            hostname.as_ref().map(ApprovedHostname::as_str),
         );
         self.close_slot(index);
     }

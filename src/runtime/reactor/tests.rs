@@ -8326,6 +8326,71 @@ mod enforcement {
     }
 
     #[test]
+    fn block_all_tls_rejection_keeps_the_triggering_peer_and_hostname() {
+        let cfg = cfg_doc1(1, "all", "notify", "connection").with_kernel_assigned_test_listener();
+        with_serving_stack_cfg(0, cfg, |serving| {
+            let port = serving
+                .listener
+                .as_ref()
+                .expect("proxy listener")
+                .local_addr()
+                .expect("bound proxy address")
+                .port();
+            let wrong_sni = hello_wire(b"evil.example.net", false);
+            for attempt in 1..=3 {
+                let mut client = admitted_client(serving, port);
+                let peer = client.local_addr().expect("triggering client address");
+                let (mut origin, upstream) = sink_pair();
+                wait_upstream_connected(&upstream);
+                serving.slots[0].upstream = Some(upstream);
+                serving.slots[0].dest_ip = Some(NumericAddr::V4([127, 0, 0, 1].into()));
+                let logs_before = serving.storage().logs().len();
+                let ja4_before = serving.storage().enforcement().counters().facts_ja4_seed();
+
+                drive_hello(serving, &wrong_sni, "sub.example.org");
+
+                assert_eq!(
+                    serving.storage().enforcement().block_all(),
+                    attempt == 3,
+                    "only the third TLS rejection crosses the Block All threshold"
+                );
+                assert_eq!(
+                    serving.storage().occupied(),
+                    0,
+                    "TLS denial releases the seat"
+                );
+                for stream in [&mut client, &mut origin] {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("closure timeout");
+                    assert_eq!(
+                        stream.read(&mut [0]).expect("read closure"),
+                        0,
+                        "denial closes without forwarding bytes"
+                    );
+                }
+                assert_eq!(
+                    serving.storage().enforcement().counters().facts_ja4_seed(),
+                    ja4_before,
+                    "invalid SNI must not seed a JA4 baseline"
+                );
+                assert_eq!(
+                    serving.storage().logs().len(),
+                    logs_before + 1,
+                    "each denial must enqueue one warning"
+                );
+                let warning = last_reject_record(serving, "tls_validation");
+                assert!(
+                    warning.starts_with("level=warn kind=reject ")
+                        && warning.contains(&format!(" client=\"{peer}\""))
+                        && warning.contains(" hostname=\"sub.example.org\""),
+                    "TLS rejection {attempt} must retain its admitted peer {peer} and approved hostname: {warning}"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn genuine_malformed_hello_still_projects_any_illegal_and_latches_scope_all() {
         let port = ephemeral_port();
         let cfg = cfg_doc1(port, "all", "notify", "connection");
