@@ -2876,11 +2876,12 @@ impl ServingLoop {
             }
             Ok(ConnectParseStep::Incomplete) => Ok(()),
             Err(err) => {
-                self.any_illegal(
+                self.refuse_illegal_connect(
                     index,
                     AnyIllegalCause::ConnectParse(ConnectHeadReason::from_connect_error(&err)),
+                    Refusal::BadRequest,
+                    self.slots[index].approved,
                 );
-                self.refuse(index, Refusal::BadRequest);
                 Ok(())
             }
         }
@@ -3053,11 +3054,12 @@ impl ServingLoop {
         match self.slots[index].parser.result().copied() {
             Some(Ok(request)) => Some(request),
             Some(Err(err)) => {
-                self.any_illegal(
+                self.refuse_illegal_connect(
                     index,
                     AnyIllegalCause::ConnectParse(ConnectHeadReason::from_connect_error(&err)),
+                    Refusal::BadRequest,
+                    self.slots[index].approved,
                 );
-                self.refuse(index, Refusal::BadRequest);
                 None
             }
             None => {
@@ -3073,6 +3075,32 @@ impl ServingLoop {
         self.refuse_with_hostname(index, Refusal::Forbidden, approved);
     }
 
+    fn refuse_illegal_connect(
+        &mut self,
+        index: usize,
+        cause: AnyIllegalCause,
+        refusal: Refusal,
+        hostname: Option<ApprovedHostname>,
+    ) {
+        let client = self.slots[index].client.as_ref();
+        let client = client.and_then(|socket| socket.peer_addr().ok());
+        self.any_illegal(index, cause);
+        if self.block_all_latched() {
+            let secs = self.storage.cache_secs(Instant::now());
+            self.storage.logs_mut().reject(
+                secs,
+                refusal.descriptor().reason,
+                client,
+                hostname.as_ref().map(ApprovedHostname::as_str),
+            );
+            self.close_slot(index);
+        } else if let Some(hostname) = hostname {
+            self.refuse_with_hostname(index, refusal, hostname);
+        } else {
+            self.refuse(index, refusal);
+        }
+    }
+
     fn apply_decision(
         &mut self,
         index: usize,
@@ -3085,8 +3113,12 @@ impl ServingLoop {
                 Ok(())
             }
             Ok(AdmissionVerdict::Forbidden) => {
-                self.any_illegal(index, AnyIllegalCause::HostNotAllowlisted);
-                self.refuse_with_hostname(index, Refusal::Forbidden, state.approved);
+                self.refuse_illegal_connect(
+                    index,
+                    AnyIllegalCause::HostNotAllowlisted,
+                    Refusal::Forbidden,
+                    Some(state.approved),
+                );
                 Ok(())
             }
             Ok(AdmissionVerdict::NoBinding) => {

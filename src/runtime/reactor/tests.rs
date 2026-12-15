@@ -8326,6 +8326,68 @@ mod enforcement {
     }
 
     #[test]
+    fn pre200_block_all_retains_available_reject_context() {
+        check_pre200_block_all(b"GET / HTTP/1.1\r\n\r\n", "bad_request", "");
+        check_pre200_block_all(
+            b"CONNECT evil.example.net:443 HTTP/1.1\r\n\r\n",
+            "forbidden",
+            " hostname=\"evil.example.net\"",
+        );
+    }
+
+    fn check_pre200_block_all(head: &'static [u8], reason: &'static str, hostname: &'static str) {
+        let cfg = cfg_doc1(1, "all", "notify", "connection").with_kernel_assigned_test_listener();
+        with_serving_stack_cfg(0, cfg, move |serving| {
+            let port = serving
+                .listener
+                .as_ref()
+                .expect("listener")
+                .local_addr()
+                .expect("address")
+                .port();
+            for attempt in 1..=3 {
+                let mut client = admitted_client(serving, port);
+                let peer = client.local_addr().expect("admitted peer address");
+                let before = serving.storage().logs().len();
+                client.write_all(head).expect("write rejected head");
+                pump_until_seats(serving, 0, "release rejected seat");
+                assert_eq!(
+                    serving.block_all_latched(),
+                    attempt == 3,
+                    "{reason} latch threshold"
+                );
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("refusal timeout");
+                let mut response = Vec::new();
+                client.read_to_end(&mut response).expect("refusal EOF");
+                let expected: &[u8] = match (attempt, reason) {
+                    (3, _) => b"",
+                    (_, "forbidden") => b"HTTP/1.1 403",
+                    _ => b"HTTP/1.1 400",
+                };
+                assert_eq!(
+                    &response[..response.len().min(expected.len().max(1))],
+                    expected,
+                    "{reason} wire reply"
+                );
+                assert_eq!(
+                    serving.storage().logs().len(),
+                    before + 1,
+                    "one rejection warning"
+                );
+                let warning = last_reject_record(serving, reason);
+                let fields = format!(" reason=\"{reason}\" client=\"{peer}\"{hostname}");
+                assert!(
+                    warning.starts_with("level=warn kind=reject ")
+                        && warning.trim_end().ends_with(&fields),
+                    "{reason} attempt {attempt}, expected {fields}: {warning}"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn block_all_tls_rejection_keeps_the_triggering_peer_and_hostname() {
         let cfg = cfg_doc1(1, "all", "notify", "connection").with_kernel_assigned_test_listener();
         with_serving_stack_cfg(0, cfg, |serving| {
