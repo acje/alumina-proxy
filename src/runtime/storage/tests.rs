@@ -953,6 +953,77 @@ fn owner_path_start_refusal_leaves_typed_token_exhausted_residue() {
 }
 
 #[test]
+fn first_serving_summary_excludes_family_recovered_in_startup() {
+    use crate::dns::transport::WindowLedger;
+    use crate::dns::{BindingList, ExchangeOutcome, apply_outcome};
+
+    let config = config_with_allowance(1, 0).with_kernel_assigned_test_listener();
+    let mut storage = ServeStorage::boot(&config).expect("boot storage");
+    let mut ledger = WindowLedger::new(1);
+    for (family, secs) in [(Family::A, 12), (Family::Aaaa, 15)] {
+        ledger.track_attempt(0, family);
+        ledger.mark_failed(0, family, FailureReason::Timeout);
+        storage
+            .schedules
+            .note_exchange_failure(0, family, secs, FailureReason::Timeout)
+            .expect("startup failure");
+        storage.note_turn_incident(0, family, secs, &TurnResult::Failed(FailureReason::Timeout));
+    }
+    let positive = ExchangeOutcome::Positive {
+        family: Family::A,
+        bindings: BindingList::from_slice(&[v4([8, 8, 8, 8])]).expect("A binding"),
+        ttl: 120,
+    };
+    let kind = PublishedKind::ResolvedPositive;
+    ledger.track_attempt(0, Family::A);
+    apply_outcome(
+        &mut storage.cache,
+        &mut storage.schedules,
+        0,
+        Generation::INITIAL,
+        30,
+        30,
+        &positive,
+    )
+    .expect("publish recovered A");
+    ledger.mark_published(0, Family::A, kind);
+    storage.note_turn_incident(0, Family::A, 30, &TurnResult::Published(kind));
+    assert_eq!(
+        storage.logs().len(),
+        0,
+        "startup transitions do not emit serving logs"
+    );
+    ledger
+        .refresh_resolved(&storage.cache, 90)
+        .expect("resolve startup ledger");
+    let origin = storage.dns().window_start();
+    let outcome = storage
+        .settle_startup(0, ledger.finish(), 90, false)
+        .expect("settle startup");
+    assert!(
+        outcome.into_listener().is_some(),
+        "recovered A permits serving handoff"
+    );
+    storage.report_incident_if_due(origin + Duration::from_secs(3690));
+    let record = storage
+        .logs()
+        .last_record_bytes()
+        .expect("first hourly summary");
+    let text = std::str::from_utf8(record).expect("log text");
+    assert!(
+        text.starts_with("level=error kind=incident_summary ")
+            && text.contains("window_start=90 window_end=3690"),
+        "first serving window epoch: {text}"
+    );
+    assert!(
+        text.contains("types=\"aaaa\"")
+            && !text.contains(" a_start=")
+            && text.contains("aaaa_start=15"),
+        "only the still-open startup family belongs in the serving window: {text}"
+    );
+}
+
+#[test]
 fn incident_window_uses_serving_open_or_startup_handoff() {
     for (opened, handoff, epoch) in [(3607, None, 3607), (12, Some(90), 90)] {
         let config = config_with_allowance(1, 0).with_kernel_assigned_test_listener();
@@ -964,9 +1035,17 @@ fn incident_window_uses_serving_open_or_startup_handoff() {
         let origin = storage.dns().window_start();
         storage.mount_clock(origin, 0);
         if let Some(handoff) = handoff {
+            let mut ledger = crate::dns::transport::WindowLedger::new(1);
+            ledger.track_attempt(0, Family::A);
+            ledger.mark_failed(0, Family::A, FailureReason::Timeout);
             publish_aaaa(&mut storage.cache, 0, handoff, 120);
+            ledger.track_attempt(0, Family::Aaaa);
+            ledger.mark_published(0, Family::Aaaa, PublishedKind::ResolvedPositive);
+            ledger
+                .refresh_resolved(&storage.cache, handoff)
+                .expect("resolve startup ledger");
             let outcome = storage
-                .settle_startup(0, StartupReport::default(), handoff, false)
+                .settle_startup(0, ledger.finish(), handoff, false)
                 .expect("settle startup");
             assert!(
                 outcome.into_listener().is_some(),

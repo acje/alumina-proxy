@@ -348,15 +348,16 @@ impl IncidentReport {
         let nr = &mut self.names[name];
         if nr.window_open {
             nr.rotate_with_incidents(now, incident);
+            for (saved, observed) in nr.incident.iter_mut().zip(incident) {
+                if observed.is_some() {
+                    *saved = observed;
+                }
+            }
         } else {
             nr.window_open = true;
             nr.window_start = opened_at;
             nr.reset_window_counters();
-        }
-        for (saved, observed) in nr.incident.iter_mut().zip(incident) {
-            if observed.is_some() {
-                *saved = observed;
-            }
+            nr.incident = incident;
         }
     }
 
