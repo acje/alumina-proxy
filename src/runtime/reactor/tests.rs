@@ -4190,55 +4190,82 @@ mod dialing {
     }
 
     #[test]
-    /// The FIRST failed dial must be recorded back into the slot ledger and the
-    /// decision re-run against the advanced cursor, exactly once per failed
-    /// establishment: with a single A binding the re-decision resolves 502
-    /// "no resolved addresses", the body that proves a retry occurred rather than
-    /// the single-attempt "upstream connection failed".
-    fn first_dial_failure_records_and_re_decides_to_no_binding_502() {
-        use crate::dns::cache::Family;
-        use crate::eligibility::NumericAddr;
+    fn dialing_error_readiness_redecides_with_exactly_one_recorded_attempt() {
         use crate::inspection::connect::ConnectParseStep;
-        use std::net::Ipv4Addr;
-        let port = ephemeral_port();
-        let upstream_port = ephemeral_port();
-        let cfg = config_pair(port, upstream_port);
-        with_serving_stack_cfg(port, cfg, move |serving| {
-            let mut client = connect(port);
-            pump_until_admitted(serving, "the connecting client must be admitted");
-            let head = format!("CONNECT sub.example.org:{upstream_port} HTTP/1.1\r\n\r\n");
-            match serving.slots[0]
-                .parser
-                .feed(head.as_bytes())
-                .expect("head feed")
-            {
-                ConnectParseStep::Complete { .. } => {}
-                ConnectParseStep::Incomplete => panic!("head should parse to completion"),
+        use crate::runtime::tunnel::MAX_UPSTREAM_ATTEMPTS;
+
+        let cfg = config(1).with_kernel_assigned_test_listener();
+        with_serving_stack_cfg(0, cfg, |serving| {
+            let no_binding = b"no resolved addresses\n".as_slice();
+            let exhausted = b"upstream connection failed\n".as_slice();
+            let port = serving
+                .listener
+                .as_ref()
+                .expect("attached listener")
+                .local_addr()
+                .expect("assigned listener address")
+                .port();
+            for (prior_failures, expected_body) in [
+                (0, no_binding),
+                (MAX_UPSTREAM_ATTEMPTS - 2, no_binding),
+                (MAX_UPSTREAM_ATTEMPTS - 1, exhausted),
+            ] {
+                let mut client = admit_retry_loop_client(serving, port);
+                let head = b"CONNECT sub.example.org:443 HTTP/1.1\r\n\r\n";
+                let slot = &mut serving.slots[0];
+                assert!(
+                    matches!(
+                        slot.parser.feed(head),
+                        Ok(ConnectParseStep::Complete { .. })
+                    ),
+                    "the admitted client's CONNECT head must be complete"
+                );
+                slot.approved = ApprovedHostname::normalize(b"sub.example.org");
+                slot.approved_port = 443;
+                slot.gate.on_connect_head(head.len());
+                slot.gate.on_authorized();
+                slot.stage = SlotStage::Dialing;
+                slot.connect_family = Some(Family::A);
+                let handle = slot.handle.take().expect("admitted slot handle");
+                for _ in 0..prior_failures {
+                    serving
+                        .storage_mut()
+                        .record_attempt(&handle, Family::A)
+                        .expect("seed a prior failed A attempt");
+                }
+                serving.slots[0].handle = Some(handle);
+
+                let token = upstream_token(serving.slots[0].slot_gen, 0);
+                serving
+                    .dispatch_readiness(
+                        token,
+                        Readiness {
+                            error: true,
+                            ..Readiness::none()
+                        },
+                    )
+                    .expect("dispatch synthetic upstream error readiness");
+                pump_until_client_ready(serving, &client, "the pre-200 502 refusal body");
+                let response = read_all(&mut client);
+                assert!(
+                    response.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
+                    "{prior_failures} prior failures must end in a pre-200 502, got {response:?}"
+                );
+                let head_end = response
+                    .windows(4)
+                    .position(|bytes| bytes == b"\r\n\r\n")
+                    .expect("complete refusal head");
+                assert_eq!(
+                    &response[head_end + 4..],
+                    expected_body,
+                    "{prior_failures} prior failures must consume exactly one attempt before re-decision"
+                );
+                assert_eq!(
+                    serving.storage().occupied(),
+                    0,
+                    "the refused slot must be released back to the pool"
+                );
             }
-            serving.slots[0].approved = ApprovedHostname::normalize(b"sub.example.org");
-            serving.slots[0].approved_port = upstream_port;
-            serving.slots[0].gate.on_authorized();
-            serving.slots[0].stage = SlotStage::Dialing;
-            serving.slots[0].connect_family = Some(Family::A);
-            serving
-                .dial(0, NumericAddr::V4(Ipv4Addr::from([127, 0, 0, 1])))
-                .expect("dial");
-            pump_until_client_ready(serving, &client, "the pre-200 502 refusal body");
-            let body = read_all(&mut client);
-            assert!(
-                body.starts_with(b"HTTP/1.1 502 Bad Gateway"),
-                "the consumed single attempt must refuse a pre-200 502, got {body:?}"
-            );
-            assert!(
-                body.windows(b"no resolved addresses".len())
-                    .any(|w| w == b"no resolved addresses"),
-                "the retry must re-decide to NoBinding, not repeat the single-attempt DialFailed, got {body:?}"
-            );
-            assert_eq!(
-                serving.storage().occupied(),
-                0,
-                "the refused slot must be released back to the pool"
-            );
         });
     }
 
