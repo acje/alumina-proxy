@@ -236,6 +236,11 @@ does not fail pin validation solely for that reason; it records an `ep` fact.
 No pin changes at runtime. A handshake or identity failure counts as a
 connection failure and never falls back to cleartext.
 
+The default production Linux build for `aarch64-unknown-linux-musl` must exclude
+Rustls's `tls12` feature. Verify this in the locked, resolved production feature
+graph for that target, excluding dev and test-harness features. Negotiating
+TLS 1.3 alone does not establish this build requirement.
+
 The current DoT crypto provider supports only classical key exchange.
 TLS 1.3, a valid pin, and `require_pqc_offer` do not make a resolver
 connection post-quantum. There is no active hybrid DoT configuration key;
@@ -1136,6 +1141,17 @@ timer framework, endpoint, or post-boot first-party allocation seam is added.
   exact idle, residual-budget and pre-response FIN retry conditions. Exercise
   sweep selection and restore, and opposite probe/cache answers; neither a
   sweep nor a corroboration may change name authorization state.
+- **DoT qualification:** Use hermetic loopback fixtures, not a public resolver.
+  Publish A and AAAA for both names in a two-name fixture on one accepted
+  connection. Verify completed TLS before DNS send, then receive. In separate
+  wrong-pin, SAN-mismatch and empty-root fixtures, count four failed exchanges
+  with no publications or A/AAAA bindings. Test fatal `protocol_version` alert
+  refusal on both trust paths; this alert is a stand-in, not a TLS 1.2 handshake.
+  Verify successful publication with a TLS 1.3-only loopback peer. For actual
+  pre-response TCP FIN with sufficient residual budget, verify one redial of
+  the same exchange under its original deadline, unchanged failure accounting
+  before publication, and successful publication. The FIN fixture does not
+  qualify `close_notify` while TCP remains open.
 - **DNS assurance:** Verify required per-entry tokens and strict-pin/recursive
   policy prerequisites, origin and AD distinctions, TTL and proof expiry
   boundaries, generation-before-assurance checks, and atomic refusals.

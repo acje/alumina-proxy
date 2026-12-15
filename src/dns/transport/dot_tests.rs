@@ -1049,11 +1049,16 @@ fn pinned_dot_resolver_resolves_both_names_over_loopback_tls() {
         Some(evidence.evidential_start() + 120),
         "the supporting TTL (120) from the real parsed reply anchors to the query-start floor"
     );
+    let a = crate::eligibility::NumericAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+    let aaaa = crate::eligibility::NumericAddr::V6("2606:4700:4700::1111".parse().unwrap());
+    for ordinal in 0..2 {
+        assert_eq!(bindings_of(&cache, ordinal, Family::A), [a]);
+        assert_eq!(bindings_of(&cache, ordinal, Family::Aaaa), [aaaa]);
+    }
     assert_eq!(
-        bindings_of(&cache, 0, Family::A),
-        vec![crate::eligibility::NumericAddr::V4(
-            std::net::Ipv4Addr::new(93, 184, 216, 34)
-        )]
+        responder.accepts(),
+        1,
+        "all four publications use one peer connection"
     );
     assert_eq!(
         transport.take_expired_pin_certs(),
@@ -1160,7 +1165,9 @@ fn unpinned_dot_with_empty_root_store_rejects_self_signed_and_publishes_nothing(
     assert_eq!(report.exchanges, 0);
     assert_eq!(report.resolved_names, 0);
     assert_eq!(bindings_of(&cache, 0, Family::A), Vec::new());
+    assert_eq!(bindings_of(&cache, 0, Family::Aaaa), Vec::new());
     assert_eq!(bindings_of(&cache, 1, Family::A), Vec::new());
+    assert_eq!(bindings_of(&cache, 1, Family::Aaaa), Vec::new());
     match report.outcomes[0] {
         NameOutcome::Failed(reason) => assert_eq!(reason.as_str(), "no_anchor"),
         _ => panic!("empty-root exchange must conclude as a failed name outcome"),
@@ -1349,11 +1356,25 @@ fn drive_to_terminal_observed(
     schedules: &mut Schedules,
     fqdn: &Fqdn,
     deadline: Instant,
-    (poll, events): (&mut Poll, &mut Events),
+    wait: (&mut Poll, &mut Events),
     mut observe: impl FnMut(&StartupDns),
 ) -> TurnResult {
+    drive_to_terminal_with_schedule(transport, cache, schedules, fqdn, deadline, wait, |t, _| {
+        observe(t);
+    })
+}
+
+fn drive_to_terminal_with_schedule(
+    transport: &mut StartupDns,
+    cache: &mut Cache,
+    schedules: &mut Schedules,
+    fqdn: &Fqdn,
+    deadline: Instant,
+    (poll, events): (&mut Poll, &mut Events),
+    mut observe: impl FnMut(&StartupDns, &Schedules),
+) -> TurnResult {
     loop {
-        observe(transport);
+        observe(transport, schedules);
         match transport
             .advance_exchange(fqdn, cache, schedules)
             .expect("a live shared-registration DoT exchange advances without a fatal error")
@@ -1588,7 +1609,9 @@ fn unpinned_dot_rejects_tls12_only_peer() {
     assert_eq!(report.exchanges, 0);
     assert_eq!(report.resolved_names, 0);
     assert_eq!(bindings_of(&cache, 0, Family::A), Vec::new());
+    assert_eq!(bindings_of(&cache, 0, Family::Aaaa), Vec::new());
     assert_eq!(bindings_of(&cache, 1, Family::A), Vec::new());
+    assert_eq!(bindings_of(&cache, 1, Family::Aaaa), Vec::new());
     drop(responder);
 }
 
@@ -1738,15 +1761,31 @@ fn reused_connection_clean_eof_is_retired_once() {
 
     let deadline = Instant::now() + Duration::from_millis(1500);
     super::tests::start_startup_exchange(&mut transport, fqdn, 1, deadline);
-    let second = drive_to_terminal(
+    let identity = |ex: &ActiveExchange| (ex.ordinal, ex.family, ex.tid, ex.deadline);
+    let original = identity(transport.active.as_ref().expect("second exchange"));
+    assert_eq!(original.3, deadline);
+    let accounting = |dns: &StartupDns, schedules: &Schedules| (dns.degradations, *schedules);
+    let before = accounting(&transport, &schedules);
+    let mut saw_retry = false;
+    let second = drive_to_terminal_with_schedule(
         &mut transport,
         &mut cache,
         &mut schedules,
         fqdn,
         deadline,
-        &mut poll,
-        &mut events,
+        (&mut poll, &mut events),
+        |transport, schedules| {
+            let ex = transport.active.as_ref().expect("pending exchange");
+            let key = identity(ex);
+            assert_eq!(key, original, "FIN retry changed the exchange");
+            if ex.stale_retried {
+                saw_retry = true;
+                let state = accounting(transport, schedules);
+                assert_eq!(state, before, "first FIN advanced failure state");
+            }
+        },
     );
+    assert!(saw_retry, "retry must precede publication");
     assert!(
         matches!(second, TurnResult::Published(_)),
         "a clean peer close before any reply octet must retire the retained transport and restart the same exchange once on a fresh connection, so the second exchange publishes instead of failing closed, got {second:?}"
@@ -1758,11 +1797,11 @@ fn reused_connection_clean_eof_is_retired_once() {
     );
     assert!(
         transport.last_failed[1][0].is_none(),
-        "the retired exchange counts no failure, so no backoff advances and no resolver is blamed"
+        "the retired transport must not record a failure origin"
     );
     assert_eq!(
         transport.incident_opens, 0,
-        "the retired exchange opens no incident"
+        "the retired transport opens no sustained incident"
     );
     let evidence = cache
         .entry(cache.name_index(0).unwrap(), Family::A)
