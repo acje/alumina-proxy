@@ -631,7 +631,10 @@ fn serve_conn_blocking_observed(
             Err(_) => return,
         }
         match tls.read_tls(&mut sock) {
-            Ok(0) => return,
+            Ok(0) => {
+                observations.tcp_eof.store(true, Ordering::SeqCst);
+                return;
+            }
             Ok(_) => {
                 if tls.process_new_packets().is_err() {
                     return;
@@ -652,6 +655,7 @@ fn serve_conn_blocking_observed(
 pub(crate) struct ResponderObservations {
     accepts: AtomicUsize,
     close_notify: AtomicBool,
+    tcp_eof: AtomicBool,
 }
 
 /// A loopback TLS responder that accepts connections until dropped, completing
@@ -2551,6 +2555,76 @@ fn assert_evidence_identity(evidence: crate::dns::cache::evidence::Evidence, ord
         Some(evidence.evidential_start() + 120),
         "exchange {ordinal} supporting TTL (120) anchors to the query-start floor"
     );
+}
+
+#[cfg(feature = "alloc-witness")]
+#[test]
+fn terminal_dot_cancel_closes_tcp_without_releasing_tls_owner() {
+    let responder = spawn_close_notify_responder(GOOD_CERT, GOOD_KEY);
+    let cfg = dot_config(&pinned_resolver());
+    let fqdn = cfg.allowlist().get(0).expect("allowed name");
+    let mut dot = DotExchange::new(&cfg, responder.port());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    dot.start_family_a(fqdn, 0, deadline);
+    for ordinal in 0..2 {
+        assert!(
+            matches!(dot.drive(fqdn, deadline), Some(TurnResult::Published(_))),
+            "DoT exchange {ordinal} publishes"
+        );
+        dot.start_family_a(fqdn, 1, deadline);
+        if ordinal == 0 {
+            dot.transport.cancel_retained_startup_exchange();
+            assert!(
+                dot.transport.conn.is_none() && dot.transport.shutdown_tls.is_none(),
+                "startup expiry reclaims TLS"
+            );
+            dot.start_family_a(fqdn, 1, deadline);
+        }
+    }
+    responder
+        .observations
+        .tcp_eof
+        .store(false, Ordering::SeqCst);
+    let owner = retained_tls(&dot);
+    let ((), counts) = crate::alloc::run_phase(crate::alloc::Phase::Serving, || {
+        dot.transport.cancel_for_shutdown();
+        dot.transport.cancel_for_shutdown();
+    });
+    assert!(
+        counts.all_zero(),
+        "terminal cancellation must not touch the retained heap: {counts:?}"
+    );
+    let retained = dot
+        .transport
+        .shutdown_tls
+        .as_ref()
+        .map(|(tls, _)| &**tls as *const _);
+    assert_eq!(
+        retained,
+        Some(owner),
+        "the same TLS owner survives both cancellations"
+    );
+    assert!(
+        dot.transport.exchange_deadline().is_none(),
+        "DNS deadline canceled"
+    );
+    let restart = dot.transport.start_exchange(
+        fqdn,
+        Family::A,
+        1,
+        deadline,
+        Generation::INITIAL,
+        ExchangeClass::Startup,
+    );
+    assert!(restart.is_err(), "terminal DNS cannot redial");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !responder.observations.tcp_eof.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "the DoT peer must see prompt TCP EOF before fixture teardown"
+        );
+        thread::yield_now();
+    }
 }
 
 #[cfg(feature = "alloc-witness")]

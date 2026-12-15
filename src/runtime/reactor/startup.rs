@@ -140,7 +140,7 @@ impl ServingLoop {
             .schedules_mut()
             .release_selection(ordinal, ex_family)
             .map_err(StartupDnsError::from)?;
-        self.storage.dns_mut().cancel_for_shutdown();
+        self.storage.dns_mut().cancel_exchange();
         Ok(())
     }
 

@@ -1161,6 +1161,7 @@ pub struct StartupDns {
     /// client connection over its own TCP socket for a `DoT` resolver. `None`
     /// between connections (closed, cancelled, or before the first connect).
     conn: Option<DnsConn>,
+    shutdown_tls: Option<(Box<ClientConnection>, Arc<AtomicU32>)>,
     /// When the retained connection was last used: stamped when an exchange
     /// concludes with a retained connection, cleared when one closes. `None` on a
     /// retained connection means no use is recorded, which retires it — no
@@ -1363,6 +1364,7 @@ impl StartupDns {
             poll,
             events,
             conn: None,
+            shutdown_tls: None,
             last_used: None,
             tls_target: None,
             query_buf: [0; QUERY_BUF_LEN],
@@ -1661,6 +1663,15 @@ impl StartupDns {
     /// surfacing a deregistration bookkeeping error on an abandoned socket
     /// that would otherwise turn a clean drain into a forced failure.
     pub(crate) fn cancel_for_shutdown(&mut self) {
+        if self.shutdown_tls.is_none()
+            && let Some(DnsConn::Tls(conn)) = self.conn.take()
+        {
+            self.shutdown_tls = Some((conn.tls, conn.expired_pin_certs));
+        }
+        self.cancel_exchange();
+    }
+
+    pub(crate) fn cancel_exchange(&mut self) {
         self.active = None;
         self.conn = None;
         self.last_used = None;
@@ -1687,7 +1698,7 @@ impl StartupDns {
             .as_ref()
             .is_some_and(|ex| ex.class == ExchangeClass::Startup)
         {
-            self.cancel_for_shutdown();
+            self.cancel_exchange();
         }
     }
 
@@ -3210,6 +3221,12 @@ impl StartupDns {
         generation: Generations,
         class: ExchangeClass,
     ) -> Result<(), StartupDnsError> {
+        if self.shutdown_tls.is_some() {
+            return Err(StartupDnsError::Transport {
+                kind: io::ErrorKind::NotConnected,
+                detail: "shutdown",
+            });
+        }
         if self.active.is_some() {
             return Err(StartupDnsError::ExchangeActive);
         }
