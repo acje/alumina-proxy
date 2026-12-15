@@ -6,7 +6,7 @@
 //!
 //! Barrier A (client->upstream): no client bytes, including `ClientHello`, are
 //! forwarded before complete validation with exactly-one SNI normalized-equal
-//! to the approved CONNECT hostname, no ECH, TLS1.3 profile ([`crate::inspection::client_hello::validate`]
+//! to the approved CONNECT hostname, no ECH, configured TLS profile ([`crate::inspection::client_hello::validate`]
 //! supplies the verdict; the gate tracks the hello boundary in the stream).
 //! Barrier B (upstream->client): no upstream bytes are forwarded before the
 //! gate opens. A successful CONNECT response alone authorizes neither

@@ -9,10 +9,14 @@ use crate::runtime::tunnel::{MAX_PENDING_PER_PEER, MAX_PENDING_SETUPS, SETUP_DEA
 const RETAINED_OFFSET: usize = 137;
 
 fn config(port: u16) -> crate::config::Config {
-    let doc = format!(
-        "listen = \"127.0.0.1:{port}\"\nstartup_unresolved_allowance = 0\nresolver = [\"1.1.1.1\"]\n[any_illegal]\nconnect_parse = {{ action = \"notify\", scope = \"connection\" }}\nhost_not_allowlisted = {{ action = \"block\", scope = \"all\" }}\ntls_profile = {{ action = \"block\", scope = \"all\" }}\nech = {{ action = \"block\", scope = \"connection\" }}\n[bad_handshake]\nthreshold = 3\nwindow_secs = 60\n[illegal_fqdn]\nthreshold = 3\nwindow_secs = 60\n[ja4]\nthreshold = 3\nwindow_secs = 60\n[allowed_fqdn.\"sub.example.org:443\"]\nearly_data = {{ action = \"notify\", scope = \"connection\" }}\nja4 = {{ action = \"notify\", scope = \"connection\" }}\ndns_assurance = \"resolver_trusted\"\n"
-    );
-    crate::config::parse_config_document(&doc).expect("valid test config")
+    crate::config::parse_config_document(&config_document(port, "block"))
+        .expect("valid test config")
+}
+
+fn config_document(port: u16, tls_action: &str) -> String {
+    format!(
+        "listen = \"127.0.0.1:{port}\"\nstartup_unresolved_allowance = 0\nresolver = [\"1.1.1.1\"]\n[any_illegal]\nconnect_parse = {{ action = \"notify\", scope = \"connection\" }}\nhost_not_allowlisted = {{ action = \"block\", scope = \"all\" }}\ntls_profile = {{ action = \"{tls_action}\", scope = \"all\" }}\nech = {{ action = \"block\", scope = \"connection\" }}\n[bad_handshake]\nthreshold = 3\nwindow_secs = 60\n[illegal_fqdn]\nthreshold = 3\nwindow_secs = 60\n[ja4]\nthreshold = 3\nwindow_secs = 60\n[allowed_fqdn.\"sub.example.org:443\"]\nearly_data = {{ action = \"notify\", scope = \"connection\" }}\nja4 = {{ action = \"notify\", scope = \"connection\" }}\ndns_assurance = \"resolver_trusted\"\n"
+    )
 }
 
 fn with_serving_stack(port: u16, body: impl FnOnce(&mut ServingLoop) + Send + 'static) {
@@ -1663,7 +1667,11 @@ mod connect_setup {
             ));
             let approved = ApprovedHostname::normalize(b"sub.example.org");
             assert_eq!(
-                client_hello::validate(insp.hello().expect("parsed hello"), &approved.unwrap()),
+                client_hello::validate(
+                    insp.hello().expect("parsed hello"),
+                    &approved.unwrap(),
+                    false
+                ),
                 Err(client_hello::ClientHelloError::ServerNameMismatch),
                 "the fixture must fail validation only on the SNI, not on parsing"
             );
@@ -1692,7 +1700,11 @@ mod connect_setup {
             ));
             let approved = ApprovedHostname::normalize(b"sub.example.org");
             assert_eq!(
-                client_hello::validate(insp.hello().expect("parsed hello"), &approved.unwrap()),
+                client_hello::validate(
+                    insp.hello().expect("parsed hello"),
+                    &approved.unwrap(),
+                    false
+                ),
                 Err(client_hello::ClientHelloError::EchPresent),
                 "the fixture must fail validation on ECH"
             );
@@ -1718,7 +1730,11 @@ mod connect_setup {
             );
             let approved = ApprovedHostname::normalize(b"sub.example.org");
             assert_eq!(
-                client_hello::validate(insp.hello().expect("parsed hello"), &approved.unwrap()),
+                client_hello::validate(
+                    insp.hello().expect("parsed hello"),
+                    &approved.unwrap(),
+                    false
+                ),
                 Err(client_hello::ClientHelloError::InvalidServerName {
                     detail: "requires exactly one host_name entry",
                 }),
@@ -1773,6 +1789,72 @@ mod connect_setup {
             assert!(matches!(ws.stage, SlotStage::WritingHello));
             assert_eq!(ws.gate.hello_end(), Some(wire.len()));
             assert_eq!(ws.fwd, 0, "no upstream socket yet; nothing forwarded");
+        });
+    }
+
+    #[test]
+    fn configured_pqc_offer_gates_the_actual_hello_write() {
+        let port = ephemeral_port();
+        let doc = format!(
+            "require_pqc_offer = true\n{}",
+            config_document(port, "notify")
+        );
+        let cfg = crate::config::parse_config_document(&doc).unwrap();
+        with_serving_stack_cfg(port, cfg, |serving| {
+            let host = "sub.example.org";
+            let ip = NumericAddr::V4(Ipv4Addr::LOCALHOST);
+            let (mut rejected_peer, upstream) = sink_pair();
+            wait_upstream_connected(&upstream);
+            rejected_peer
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            serving.slots[0].upstream = Some(upstream);
+            serving.slots[0].dest_ip = Some(ip);
+            drive_hello(serving, &hello_wire(host.as_bytes(), false), host);
+            assert!(matches!(serving.slots[0].stage, SlotStage::Idle));
+            assert_eq!(
+                rejected_peer.read(&mut [0; 1]).unwrap(),
+                0,
+                "EOF before any tunnel byte"
+            );
+            assert_eq!(
+                serving.storage().enforcement().counters().facts_ja4_seed(),
+                0
+            );
+            assert_eq!(
+                serving
+                    .storage()
+                    .enforcement()
+                    .counters()
+                    .facts_any_illegal(crate::enforcement::policy::AnyIllegalCause::TlsProfile(
+                        HelloRejectReason::Profile
+                    )),
+                1
+            );
+
+            let mut share = vec![0x04, 0xc4, 0x11, 0xec, 0x04, 0xc0];
+            share.resize(6 + 1216, 0x5a);
+            let wire = hello_wire_ext(
+                host.as_bytes(),
+                false,
+                &[(10, &[0, 2, 0x11, 0xec]), (51, &share)],
+            );
+            let (mut admitted_peer, upstream) = sink_pair();
+            wait_upstream_connected(&upstream);
+            admitted_peer
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            serving.slots[0].upstream = Some(upstream);
+            serving.slots[0].dest_ip = Some(ip);
+            drive_hello(serving, &wire, host);
+            let mut received = vec![0; wire.len()];
+            admitted_peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, wire);
+            assert!(serving.slots[0].gate.is_open());
+            assert_eq!(
+                serving.storage().enforcement().counters().facts_ja4_seed(),
+                1
+            );
         });
     }
 
@@ -8220,7 +8302,8 @@ mod enforcement {
             assert_eq!(
                 client_hello::validate(
                     insp.hello().expect("parsed hello"),
-                    &approved.expect("approx")
+                    &approved.expect("approx"),
+                    false,
                 ),
                 Err(client_hello::ClientHelloError::ServerNameMismatch),
                 "the fixture must fail validation only on the SNI, not on parsing"

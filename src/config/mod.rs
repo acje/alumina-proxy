@@ -202,6 +202,7 @@ pub struct Config {
     entry_requirements: Vec<AssuranceRequirement>,
     listen: ListenAddr,
     startup_unresolved_allowance: u8,
+    require_pqc_offer: bool,
     control: ControlTable,
     resolver: ResolverSet,
     cname_bailiwick: Vec<Vec<String>>,
@@ -263,6 +264,10 @@ impl Config {
     #[must_use]
     pub const fn startup_unresolved_allowance(&self) -> u8 {
         self.startup_unresolved_allowance
+    }
+
+    pub(crate) const fn require_pqc_offer(&self) -> bool {
+        self.require_pqc_offer
     }
 
     #[must_use]
@@ -610,6 +615,16 @@ fn from_table(table: &toml::Table) -> Result<Config, ConfigError> {
     let any_controls = parse_any_illegal(any_illegal)?;
     let control = ControlTable::new(any_controls, &parsed.early_data, &parsed.ja4)
         .expect("build_allowlist validated 1..=32 entries, so ControlTable::new cannot fail");
+    let require_pqc_offer = match table.get("require_pqc_offer") {
+        None => false,
+        Some(toml::Value::Boolean(value)) => *value,
+        Some(value) => {
+            return Err(ConfigError::WrongType(format!(
+                "require_pqc_offer: expected boolean, got {}",
+                value_kind(value)
+            )));
+        }
+    };
     let resolver = build_resolver_set(table)?;
     check_declared_root(resolver.recursion_policy(), &parsed)?;
     let gates = build_gates(table)?;
@@ -618,6 +633,7 @@ fn from_table(table: &toml::Table) -> Result<Config, ConfigError> {
         entry_requirements: parsed.requirements,
         listen,
         startup_unresolved_allowance: allowance,
+        require_pqc_offer,
         control,
         resolver,
         cname_bailiwick: parsed.bailiwicks,
@@ -639,6 +655,7 @@ fn reject_unknown_keys(table: &toml::Table) -> Result<(), ConfigError> {
                 | "early_data"
                 | "ja4"
                 | "recursive_dnssec_policy"
+                | "require_pqc_offer"
         ) {
             return Err(match value {
                 toml::Value::Table(_) => ConfigError::UnknownTable(key.clone()),

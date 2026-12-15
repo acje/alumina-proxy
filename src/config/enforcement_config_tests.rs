@@ -1062,6 +1062,28 @@ fn gates_single_present_section_leaves_others_default() {
 }
 
 #[test]
+fn pqc_offer_flag_is_an_optional_global_boolean() {
+    let doc = gate_doc("");
+    let baseline = parse_config_document(&doc).unwrap();
+    assert_eq!(
+        parse_config_document(&format!("require_pqc_offer = false\n{doc}")).unwrap(),
+        baseline
+    );
+    for invalid in ["\"true\"", "1", "[]"] {
+        let err =
+            parse_config_document(&format!("require_pqc_offer = {invalid}\n{doc}")).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::WrongType(field) if field.contains("require_pqc_offer"))
+        );
+        assert_eq!(err.exit_status(), 78);
+    }
+    let misplaced = parse_config_document(&format!("{doc}require_pqc_offer = true\n")).unwrap_err();
+    assert!(
+        matches!(misplaced, ConfigError::UnknownKey(key) if key == "allowed_fqdn.a.example.org:443.require_pqc_offer")
+    );
+}
+
+#[test]
 fn gate_section_threshold_zero_rejected_for_each_section() {
     for name in GATE_SECTIONS {
         let doc = gate_doc(&gate_section(name, 0, 300));

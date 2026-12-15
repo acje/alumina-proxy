@@ -54,9 +54,22 @@ const ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 const ENCRYPTED_SERVER_NAME: u16 = 0xffce;
 const ALPN: u16 = 16;
 const SIGNATURE_ALGORITHMS: u16 = 13;
+const SUPPORTED_GROUPS: u16 = 10;
+const PRE_SHARED_KEY: u16 = 41;
+const EARLY_DATA: u16 = 42;
+const KEY_SHARE: u16 = 51;
+const X25519_MLKEM768: u16 = 0x11ec;
+const HYBRID_CLIENT_SHARE_LEN: u16 = 1216;
 
 const TLS13: u16 = 0x0304;
 const TLS12: u16 = 0x0303;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialOffer {
+    Other,
+    FullHybridOnly,
+    Ech,
+}
 const TLS10: u16 = 0x0301;
 
 /// A parsed and framed `ClientHello`, before profile validation. All fields are
@@ -69,7 +82,7 @@ pub struct ClientHello {
     sni: [u8; FQDN_MAX_LEN],
     sni_len: usize,
     sni_entries: u8,
-    has_ech: bool,
+    offer: InitialOffer,
     ciphers: [u16; MAX_CIPHERS],
     ciphers_len: usize,
     extensions: [u16; MAX_EXTENSIONS],
@@ -102,7 +115,7 @@ impl ClientHello {
     /// Whether the `encrypted_client_hello` (ECH) extension was present.
     #[must_use]
     pub const fn has_ech(&self) -> bool {
-        self.has_ech
+        matches!(self.offer, InitialOffer::Ech)
     }
 
     /// The offered cipher suites in wire order, including SCSV `0x00ff` and
@@ -179,7 +192,7 @@ impl fmt::Debug for ClientHello {
             .field("sni", &self.server_name())
             .field("sni_len", &self.sni_len)
             .field("sni_entries", &self.sni_entries)
-            .field("has_ech", &self.has_ech)
+            .field("offer", &self.offer)
             .field("ciphers", &self.ciphers())
             .field("ciphers_len", &self.ciphers_len)
             .field("extensions", &self.extensions())
@@ -199,7 +212,7 @@ impl PartialEq for ClientHello {
             self.record_version,
             self.sni_len,
             self.sni_entries,
-            self.has_ech,
+            self.offer,
             self.ciphers_len,
             self.extensions_len,
             self.alpn_len,
@@ -209,7 +222,7 @@ impl PartialEq for ClientHello {
             other.record_version,
             other.sni_len,
             other.sni_entries,
-            other.has_ech,
+            other.offer,
             other.ciphers_len,
             other.extensions_len,
             other.alpn_len,
@@ -262,6 +275,7 @@ pub enum ClientHelloError {
     MalformedExtension { ext: u16 },
     TooManyExtensions,
     TooManySigAlgs,
+    PqcOfferRequired,
     EchPresent,
     InvalidServerName { detail: &'static str },
     ServerNameMismatch,
@@ -341,6 +355,10 @@ impl fmt::Display for ClientHelloError {
                     "ClientHello carries more than 64 signature_algorithms entries"
                 )
             }
+            ClientHelloError::PqcOfferRequired => write!(
+                f,
+                "initial ClientHello requires a full X25519MLKEM768-only offer"
+            ),
             ClientHelloError::EchPresent => write!(
                 f,
                 "encrypted_client_hello (ECH) extension present; rejected"
@@ -398,7 +416,8 @@ impl HelloRejectReason {
             | ClientHelloError::DuplicateExtension { .. }
             | ClientHelloError::MalformedExtension { .. }
             | ClientHelloError::TooManyExtensions
-            | ClientHelloError::TooManySigAlgs => HelloRejectReason::Profile,
+            | ClientHelloError::TooManySigAlgs
+            | ClientHelloError::PqcOfferRequired => HelloRejectReason::Profile,
         }
     }
 }
@@ -660,6 +679,7 @@ struct ExtensionScan {
     sni_len: usize,
     sni_entries: u8,
     has_ech: bool,
+    pqc_extensions_valid: bool,
     alpn: [u8; MAX_ALPN_VALUE],
     alpn_len: usize,
     sigalgs: [u16; MAX_SIGALGS],
@@ -669,6 +689,20 @@ struct ExtensionScan {
 }
 
 impl ExtensionScan {
+    fn initial_offer(&self) -> InitialOffer {
+        let extensions = &self.seen[..self.seen_count];
+        if self.has_ech {
+            InitialOffer::Ech
+        } else if self.pqc_extensions_valid
+            && extensions.contains(&SUPPORTED_GROUPS)
+            && extensions.contains(&KEY_SHARE)
+        {
+            InitialOffer::FullHybridOnly
+        } else {
+            InitialOffer::Other
+        }
+    }
+
     const fn new() -> Self {
         ExtensionScan {
             versions: [0u16; MAX_VERSIONS],
@@ -678,6 +712,7 @@ impl ExtensionScan {
             sni_len: 0,
             sni_entries: 0,
             has_ech: false,
+            pqc_extensions_valid: true,
             alpn: [0u8; MAX_ALPN_VALUE],
             alpn_len: 0,
             sigalgs: [0u16; MAX_SIGALGS],
@@ -745,9 +780,23 @@ fn apply_extension(
             let sigalgs_len = parse_sig_algs(ext_data, &mut state.sigalgs)?;
             state.sigalgs_len = sigalgs_len;
         }
+        SUPPORTED_GROUPS => {
+            let [hi, lo] = X25519_MLKEM768.to_be_bytes();
+            state.pqc_extensions_valid &= ext_data == [0, 2, hi, lo];
+        }
+        KEY_SHARE => state.pqc_extensions_valid &= sole_hybrid_client_share(ext_data),
+        PRE_SHARED_KEY | EARLY_DATA => state.pqc_extensions_valid = false,
         _ => {}
     }
     Ok(())
+}
+
+fn sole_hybrid_client_share(data: &[u8]) -> bool {
+    let [group_hi, group_lo] = X25519_MLKEM768.to_be_bytes();
+    let [share_hi, share_lo] = HYBRID_CLIENT_SHARE_LEN.to_be_bytes();
+    let [list_hi, list_lo] = (4 + HYBRID_CLIENT_SHARE_LEN).to_be_bytes();
+    data.len() == 6 + usize::from(HYBRID_CLIENT_SHARE_LEN)
+        && data.starts_with(&[list_hi, list_lo, group_hi, group_lo, share_hi, share_lo])
 }
 
 fn parse_body(body: &[u8], record_version: u16) -> Result<ClientHello, ClientHelloError> {
@@ -793,7 +842,7 @@ fn parse_body(body: &[u8], record_version: u16) -> Result<ClientHello, ClientHel
         sni: state.sni,
         sni_len: state.sni_len,
         sni_entries: state.sni_entries,
-        has_ech: state.has_ech,
+        offer: state.initial_offer(),
         ciphers,
         ciphers_len: cs_count,
         extensions: state.seen,
@@ -973,23 +1022,19 @@ fn parse_sig_algs(data: &[u8], out: &mut [u16; MAX_SIGALGS]) -> Result<usize, Cl
     Ok(count)
 }
 
-/// Validates the parsed `ClientHello` against the TLS 1.3-only golden path and
-/// the approved CONNECT hostname. Unknown and GREASE extensions were already
-/// skipped by length during parsing; ECH is rejected here as a profile rule.
-///
-/// On success mints the [`HelloAccepted`] capability: its field is private and
-/// no constructor exists outside this module, so the returned witness can only
-/// be produced by an actual validation (xz3f N7), never by caller discipline.
+/// Validates identity and the configured initial-offer profile before minting
+/// a forwarding witness. It does not attest to an endpoint's negotiation.
 ///
 /// # Errors
 ///
-/// Returns `ServerNameMismatch` when the SNI does not equal `approved`, and
-/// the profile errors above when the ECH or identity rules fail.
+/// Returns the identity or ECH error first, then `PqcOfferRequired` when the
+/// strict offer is required and absent.
 pub fn validate(
     ch: &ClientHello,
     approved: &ApprovedHostname,
+    require_pqc_offer: bool,
 ) -> Result<HelloAccepted, ClientHelloError> {
-    if ch.has_ech {
+    if ch.has_ech() {
         return Err(ClientHelloError::EchPresent);
     }
     if ch.sni_entries != 1 {
@@ -999,6 +1044,9 @@ pub fn validate(
     }
     if ch.server_name() != approved.as_bytes() {
         return Err(ClientHelloError::ServerNameMismatch);
+    }
+    if require_pqc_offer && ch.offer != InitialOffer::FullHybridOnly {
+        return Err(ClientHelloError::PqcOfferRequired);
     }
     Ok(HelloAccepted { _private: () })
 }

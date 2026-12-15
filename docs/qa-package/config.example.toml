@@ -2,6 +2,8 @@
 # 0.0.0.0:<port> for a dedicated VPC appliance (hard RCE egress confinement).
 listen = "127.0.0.1:5353"
 startup_unresolved_allowance = 0
+# Optional global initial-ClientHello offer check; it does not change resolver TLS.
+# require_pqc_offer = true
 # Validated resolver set: 1..=5 numeric unicast IPv4/IPv6 addresses, no zone
 # identifiers, each in one of three forms (docs/alumina-proxy.md
 # §Configuration & DNS; §Directory — three resolver trust forms):
@@ -38,11 +40,10 @@ connect_parse = { action = "notify", scope = "connection" }
 host_not_allowlisted = { action = "notify", scope = "connection" }
 tls_profile = { action = "notify", scope = "connection" }
 ech = { action = "notify", scope = "connection" }
-# Optional per-class all-scope gate bars (docs/alumina-proxy.md §Keyed
-# configuration schema): each section absent -> defaults threshold = 1 (the
-# FIRST deviation of that class arms all-scope block, sticky until restart),
-# window_secs = 900. Raising a threshold is the operator's deliberate choice to
-# tolerate a bounded burst — never a hidden tolerated rate. bad_handshake counts
+# Optional gate sections: omit all three for threshold 1 and window 900s.
+# An explicit threshold changes when an eligible Block All latches,
+# never the baseline denial.
+# bad_handshake counts
 # ConnectParse/TlsProfile/Ech facts; illegal_fqdn counts
 # HostNotAllowlisted facts; ja4 counts only its Block-All facts. An [early_data] gate
 # section is rejected at load (exit 78): its all-scope block action is unreachable by

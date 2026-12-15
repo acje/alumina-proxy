@@ -3430,10 +3430,9 @@ impl ServingLoop {
             self.close_slot(index);
             return;
         };
-        let verdict = self.slots[index]
-            .inspector
-            .hello()
-            .map(|hello| client_hello::validate(hello, &approved));
+        let verdict = self.slots[index].inspector.hello().map(|hello| {
+            client_hello::validate(hello, &approved, self.storage.config().require_pqc_offer())
+        });
         let accepted = match verdict {
             Some(Ok(accepted)) => accepted,
             Some(Err(err)) => {

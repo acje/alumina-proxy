@@ -221,11 +221,132 @@ fn alpn_ext(values: &[&[u8]]) -> Vec<u8> {
     ext
 }
 
+fn hybrid_client_share() -> Vec<u8> {
+    let mut share = vec![0x04, 0xc4, 0x11, 0xec, 0x04, 0xc0];
+    share.resize(6 + 1216, 0x5a);
+    share
+}
+
+#[test]
+fn pqc_offer_requires_exclusive_matching_groups_and_complete_share() {
+    let sni = sni_extension_data(&["sub.example.org"]);
+    let host = approved("sub.example.org");
+    let check = |extra: &[(u16, &[u8])]| {
+        let mut exts: Vec<(u16, &[u8])> = vec![(43, &[2, 3, 4]), (0, &sni)];
+        exts.extend_from_slice(extra);
+        let ch = parse_one(&hello_with_ciphers_and_extensions(&[0x1301], &exts)).unwrap();
+        validate(&ch, &host, true)
+    };
+    let group = [0, 2, 0x11, 0xec];
+    let mixed = [0, 4, 0x11, 0xec, 0, 0x1d];
+    let share = hybrid_client_share();
+    assert!(
+        check(&[(51, &share), (45, &[1, 1]), (10, &group)]).is_ok(),
+        "PSK modes without an identity must not prevent admission of a full hybrid offer"
+    );
+    let denied = Err(ClientHelloError::PqcOfferRequired);
+    assert_eq!(check(&[(10, &group)]), denied);
+    assert_eq!(check(&[(51, &share)]), denied);
+    for wrong_group in [[0, 2, 0, 0x1d], [0, 4, 0x11, 0xec]] {
+        assert_eq!(check(&[(10, &wrong_group), (51, &share)]), denied);
+    }
+    assert_eq!(check(&[(10, &[0, 2, 0x11, 0xec, 0]), (51, &share)]), denied);
+    assert_eq!(check(&[(10, &mixed), (51, &share)]), denied);
+    assert_eq!(
+        check(&[(10, &group), (51, &share[..share.len() - 1])]),
+        denied
+    );
+    for offset in [1, 3, 5] {
+        let mut malformed = share.clone();
+        malformed[offset] ^= 1;
+        assert_eq!(check(&[(10, &group), (51, &malformed)]), denied);
+    }
+    let mut trailing = share.clone();
+    trailing.push(0);
+    assert_eq!(check(&[(10, &group), (51, &trailing)]), denied);
+    let mut extra_share = share.clone();
+    extra_share.extend_from_slice(&[0, 0x1d, 0, 32]);
+    extra_share.extend_from_slice(&[0x44; 32]);
+    extra_share[..2].copy_from_slice(&1256_u16.to_be_bytes());
+    assert_eq!(check(&[(10, &group), (51, &extra_share)]), denied);
+    let mut psk = vec![0, 7, 0, 1, b'x', 0, 0, 0, 0, 0, 33, 32];
+    psk.extend_from_slice(&[0x44; 32]);
+    assert_eq!(
+        check(&[(10, &group), (51, &share), (45, &[1, 1]), (41, &psk)]),
+        denied
+    );
+    assert_eq!(check(&[(10, &group), (51, &share), (42, &[])]), denied);
+    let alpn = alpn_ext(&[b"nats"]);
+    assert_eq!(check(&[(16, &alpn)]), denied);
+    assert_eq!(check(&[(0xfe0d, &[])]), Err(ClientHelloError::EchPresent));
+    let other = parse_one(&hello_msg(TLS12, &[TLS13], &["other.example"], false)).unwrap();
+    assert_eq!(
+        validate(&other, &host, true),
+        Err(ClientHelloError::ServerNameMismatch)
+    );
+}
+
+#[test]
+fn pqc_offer_never_masks_ech() {
+    let host = approved("sub.example.org");
+    let sni = sni_extension_data(&["sub.example.org"]);
+    let share = hybrid_client_share();
+    for ech in [0xfe0d, 0xffce] {
+        let extensions: &[(u16, &[u8])] = &[
+            (43, &[2, 3, 4]),
+            (0, &sni),
+            (10, &[0, 2, 0x11, 0xec]),
+            (51, &share),
+            (ech, &[]),
+        ];
+        let hello = parse_one(&hello_with_ciphers_and_extensions(&[0x1301], extensions)).unwrap();
+        assert!(hello.has_ech());
+        for required in [false, true] {
+            assert_eq!(
+                validate(&hello, &host, required),
+                Err(ClientHelloError::EchPresent)
+            );
+        }
+    }
+}
+
+#[cfg(feature = "alloc-witness")]
+#[test]
+fn fragmented_pqc_offer_is_checked_without_heap_activity() {
+    use crate::alloc::{self, Phase};
+    let host = approved("sub.example.org");
+    let sni = sni_extension_data(&["sub.example.org"]);
+    let share = hybrid_client_share();
+    let wire = hello_with_ciphers_and_extensions(
+        &[0x1301],
+        &[
+            (43, &[2, 3, 4]),
+            (0, &sni),
+            (10, &[0, 2, 0x11, 0xec]),
+            (51, &share),
+        ],
+    );
+    let mut inspector = ClientHelloInspector::new();
+    let (verdict, counts) = alloc::run_phase(Phase::Serving, || {
+        let (first, last) = wire.split_at(wire.len() - 300);
+        assert_eq!(inspector.feed(first), Ok(HelloParseStep::NeedMore));
+        assert_eq!(
+            inspector.feed(last),
+            Ok(HelloParseStep::Complete {
+                consumed: wire.len()
+            })
+        );
+        validate(inspector.hello().unwrap(), &host, true)
+    });
+    assert!(verdict.is_ok());
+    assert!(counts.all_zero(), "{counts:?}");
+}
+
 #[test]
 fn accepts_tls13_with_single_sni() {
     let msg = hello_msg(TLS12, &[TLS13], &["sub.example.org"], false);
     let ch = parse_one(&msg).expect("parse");
-    let v = validate(&ch, &approved("sub.example.org"));
+    let v = validate(&ch, &approved("sub.example.org"), false);
     assert!(v.is_ok(), "valid TLS1.3 ClientHello: {v:?}");
     assert_eq!(ch.offered_versions(), &[TLS13]);
     assert_eq!(ch.server_name(), b"sub.example.org");
@@ -248,7 +369,7 @@ fn accepts_hello_with_a_real_legacy_session_id() {
         hello_msg_full(TLS12, &[TLS13], &["sub.example.org"], false, &[], TLS10);
     let ch =
         parse_one(&with_session_id).expect("a 32-byte legacy_session_id must not shift the parse");
-    let v = validate(&ch, &approved("sub.example.org"));
+    let v = validate(&ch, &approved("sub.example.org"), false);
     assert!(
         v.is_ok(),
         "valid TLS1.3 ClientHello with a session id: {v:?}"
@@ -275,7 +396,7 @@ fn accepts_record_version_0303() {
     let msg = hello_msg_full(TLS12, &[TLS13], &["sub.example.org"], false, &[], TLS12);
     let ch = parse_one(&msg).expect("a TLS1.2 record-layer version must be accepted");
     assert_eq!(ch.record_version, TLS12);
-    let v = validate(&ch, &approved("sub.example.org"));
+    let v = validate(&ch, &approved("sub.example.org"), false);
     assert!(v.is_ok(), "valid ClientHello in a 0x0303 record: {v:?}");
     assert_eq!(
         &ch.ja4()[1..3],
@@ -293,7 +414,7 @@ fn fragmented_records_are_boundary_independent() {
             HelloParseStep::NeedMore => {}
             HelloParseStep::Complete { .. } => {
                 let hello = inspector.hello().expect("complete has hello");
-                validate(hello, &approved("sub.example.org")).expect("valid");
+                validate(hello, &approved("sub.example.org"), false).expect("valid");
                 return;
             }
         }
@@ -310,7 +431,7 @@ fn handshake_split_across_records_completes() {
     match inspector.feed(&split).expect("feed") {
         HelloParseStep::Complete { consumed } => {
             let hello = inspector.hello().expect("complete has hello");
-            validate(hello, &approved("sub.example.org")).expect("valid");
+            validate(hello, &approved("sub.example.org"), false).expect("valid");
             assert_eq!(consumed, split.len(), "consumed ends at the hello");
         }
         HelloParseStep::NeedMore => panic!("multi-record handshake must complete"),
@@ -374,7 +495,7 @@ fn skips_non_empty_extension_bodies_by_length() {
     let fixture = nested_extension_hello();
     let ch = parse_one(&fixture.wire)
         .expect("non-empty extension bodies must be skipped by their declared length");
-    let v = validate(&ch, &approved("sub.example.org"));
+    let v = validate(&ch, &approved("sub.example.org"), false);
     assert!(v.is_ok(), "valid ClientHello with nested bodies: {v:?}");
     assert_eq!(ch.offered_versions(), &[TLS13]);
     assert_eq!(ch.sni_entries(), 1);
@@ -425,7 +546,7 @@ fn split_hello_inside_extension_data_completes() {
     match inspector.feed(&split).expect("feed") {
         HelloParseStep::Complete { consumed } => {
             let hello = inspector.hello().expect("complete has hello");
-            validate(hello, &approved("sub.example.org")).expect("valid");
+            validate(hello, &approved("sub.example.org"), false).expect("valid");
             assert_eq!(consumed, split.len(), "consumed ends at the hello");
             assert_eq!(
                 hello.ja4(),
@@ -553,7 +674,7 @@ fn rejects_ech() {
     let msg = hello_msg(TLS12, &[TLS13], &["sub.example.org"], true);
     let ch = parse_one(&msg).expect("parse");
     assert_eq!(
-        validate(&ch, &approved("sub.example.org")),
+        validate(&ch, &approved("sub.example.org"), false),
         Err(ClientHelloError::EchPresent)
     );
 }
@@ -568,7 +689,7 @@ fn rejects_esni_codepoint() {
     let ch = parse_one(&msg).expect("parse");
     assert!(ch.has_ech());
     assert_eq!(
-        validate(&ch, &approved("sub.example.org")),
+        validate(&ch, &approved("sub.example.org"), false),
         Err(ClientHelloError::EchPresent)
     );
 }
@@ -578,7 +699,7 @@ fn rejects_mismatched_sni() {
     let msg = hello_msg(TLS12, &[TLS13], &["other.example.net"], false);
     let ch = parse_one(&msg).expect("parse");
     assert_eq!(
-        validate(&ch, &approved("sub.example.org")),
+        validate(&ch, &approved("sub.example.org"), false),
         Err(ClientHelloError::ServerNameMismatch)
     );
 }
@@ -588,7 +709,7 @@ fn trailing_dot_sni_matches_approved() {
     let msg = hello_msg(TLS12, &[TLS13], &["sub.example.org."], false);
     let ch = parse_one(&msg).expect("parse");
     assert_eq!(ch.server_name(), b"sub.example.org");
-    assert!(validate(&ch, &approved("sub.example.org")).is_ok());
+    assert!(validate(&ch, &approved("sub.example.org"), false).is_ok());
 }
 
 #[test]
@@ -596,7 +717,7 @@ fn uppercase_sni_matches_approved() {
     let msg = hello_msg(TLS12, &[TLS13], &["SUB.Example.ORG"], false);
     let ch = parse_one(&msg).expect("parse");
     assert_eq!(ch.server_name(), b"sub.example.org");
-    assert!(validate(&ch, &approved("sub.example.org")).is_ok());
+    assert!(validate(&ch, &approved("sub.example.org"), false).is_ok());
 }
 
 #[test]
@@ -604,7 +725,7 @@ fn rejects_two_sni_entries() {
     let msg = hello_msg(TLS12, &[TLS13], &["sub.example.org", "other.test"], false);
     let ch = parse_one(&msg).expect("parse");
     assert_eq!(
-        validate(&ch, &approved("sub.example.org")),
+        validate(&ch, &approved("sub.example.org"), false),
         Err(ClientHelloError::InvalidServerName {
             detail: "requires exactly one host_name entry",
         })
@@ -856,7 +977,7 @@ fn absent_sni_is_missing_identity() {
     let ch = parse_one(&wire).expect("an absent-SNI hello parses; validation denies it");
     assert_eq!(ch.sni_entries(), 0);
     assert_eq!(
-        validate(&ch, &approved("sub.example.org")),
+        validate(&ch, &approved("sub.example.org"), false),
         Err(ClientHelloError::InvalidServerName {
             detail: "requires exactly one host_name entry",
         })
@@ -883,7 +1004,7 @@ fn trailing_dot_other_domain_mismatch_still_rejected() {
     let ch = parse_one(&msg).expect("parse");
     assert_eq!(ch.server_name(), b"sub.example.com");
     assert_eq!(
-        validate(&ch, &approved("sub.example.org")),
+        validate(&ch, &approved("sub.example.org"), false),
         Err(ClientHelloError::ServerNameMismatch),
         "normalizing a trailing dot must not mask a genuine two-domain mismatch"
     );
@@ -1127,7 +1248,7 @@ fn ja4_ver_falls_back_to_record_layer_protocol_version() {
         sni: [0u8; FQDN_MAX_LEN],
         sni_len: 0,
         sni_entries: 0,
-        has_ech: false,
+        offer: InitialOffer::Other,
         ciphers: [0u16; MAX_CIPHERS],
         ciphers_len: 0,
         extensions: [0u16; MAX_EXTENSIONS],

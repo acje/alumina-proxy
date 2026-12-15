@@ -88,7 +88,34 @@ Alumina's own configuration is strict; client input is accepted where variants h
 - **Identity and framing:** Require exactly one `server_name` extension containing exactly one entry of type `host_name` (0), matching the approved CONNECT hostname. Compare the name case-insensitively after removing a single trailing dot; reject an empty, IP-literal, or otherwise invalid hostname. Validate enclosing lengths, vectors, and extension boundaries; reject duplicate extensions and malformed or ambiguous identity. Well-framed unknown extensions and GREASE values may be skipped by length; do not introduce cipher-suite or ALPN policy.
 - **Declared handshake length:** In a valid initial handshake record, decide the ClientHello length bound as soon as its four-byte handshake header is available, even if the record payload is incomplete. If four plus the declared body length exceeds 16 KiB, immediately reject as a TLS-profile failure; do not wait for another byte or for the setup deadline. A total of exactly 16 KiB passes only this length check. No partial header or body authorizes forwarding.
 - **ECH:** Reject the `encrypted_client_hello` (`0xfe0d`) extension and the `encrypted_server_name` (`0xffce`) codepoint, including ECH GREASE, regardless of outer SNI; `0xff01` (`renegotiation_info`) is not an ECH signal. Golden-path clients must not send ECH. Never strip or rewrite extensions.
-- **Inspection scope:** Inspect only the initial ClientHello, preserving fragmentation and all buffered bytes. Later handshake messages and encrypted application traffic remain opaque. A second ClientHello following a HelloRetryRequest is not inspected; it adds no capability beyond the accepted domain-fronting limitation. The version check constrains the client's advertised profile; it does not authenticate the upstream server or independently verify the version actually negotiated by the endpoints.
+- **Inspection scope:** Inspect only the initial ClientHello, preserving fragmentation and all buffered bytes. Later handshake messages, including a second ClientHello following a HelloRetryRequest, and encrypted application traffic are outside inspection. An offered version or group is not proof of what the endpoints negotiated.
+
+#### Optional post-quantum key-exchange offer
+
+When `require_pqc_offer` is true, the complete initial ClientHello must offer
+a full TLS 1.3 handshake with **only** `X25519MLKEM768`
+([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html), group `0x11ec`):
+
+- `supported_groups` contains exactly one group, `0x11ec`. `key_share`
+  contains exactly one entry for that group with exactly 1216 key-exchange
+  bytes (1184-byte ML-KEM-768 encapsulation key and 32-byte X25519 share).
+  Both vector lengths and the entry length must fit exactly. No empty share,
+  second entry, GREASE placeholder in these two lists, or trailing byte
+  satisfies this deliberately narrow profile.
+- Both `pre_shared_key` and TLS `early_data` must be absent. Advertising PSK
+  modes without offering any PSK identity does not by itself offer resumption.
+  The existing SNI, ECH, version, framing, and size checks still apply.
+- Check this offer after existing framing, ECH and matching-SNI validation;
+  it does not replace those failures or their attribution. Failure of the
+  offer check is a mandatory `tls_profile` denial before any client tunnel bytes
+  are written upstream or the ordinal's JA4 baseline is updated. An upstream TCP connect and
+  the HTTP `200` may already have occurred; neither authorizes forwarding.
+  Do not rewrite the offer, retry with a classical group, or log key shares.
+
+This checks the **offer**, not the key material or the negotiated session.
+Clients and servers must enforce the actual handshake and server authentication.
+It is not a claim of post-quantum signatures, certificates, or end-to-end
+protection against a compromised endpoint. The flag does not configure DoT.
 
 ## Configuration & DNS
 
@@ -111,7 +138,7 @@ required values. DNS and network failures are not configuration errors.
 
 | Placement | Required | Optional |
 | --- | --- | --- |
-| Document | `listen`, `resolver`, `startup_unresolved_allowance`, `[any_illegal]`, 1–32 keyed allowlist tables | `recursive_dnssec_policy`; `[bad_handshake]`, `[illegal_fqdn]`, `[ja4]` |
+| Document | `listen`, `resolver`, `startup_unresolved_allowance`, `[any_illegal]`, 1–32 keyed allowlist tables | `recursive_dnssec_policy`, `require_pqc_offer`; `[bad_handshake]`, `[illegal_fqdn]`, `[ja4]` |
 | `[allowed_fqdn."<fqdn>:<port>"]` | `early_data`, `ja4`, `dns_assurance` | `cname_bailiwick` |
 
 - `listen` is a string `address:port`, with a numeric IPv4 or bracketed IPv6
@@ -134,6 +161,10 @@ required values. DNS and network failures are not configuration errors.
   keyed entries minus one. Zero requires every entry to be usable; every valid
   allowance requires at least one usable entry. It never grants destination
   authorization.
+- `require_pqc_offer` is a global TOML boolean, read once at boot. Omitted
+  or `false` preserves the existing tunnel profile; `true` enables the
+  [strict offer check](#optional-post-quantum-key-exchange-offer) for every
+  ordinal. A non-boolean or per-entry spelling is a configuration error.
 - `[any_illegal]` has exactly four keys: `connect_parse`, `host_not_allowlisted`,
   `tls_profile`, and `ech`. A control is an inline `{ action, scope }` table with
   exactly those two keys, except where the table below permits bare `"ignore"`.
@@ -150,10 +181,13 @@ required values. DNS and network failures are not configuration errors.
 allowlist array. `"ignore"` suppresses the configured effect, not a mandatory
 denial or the recording of a JA4 baseline.
 
-Only the three optional gate sections supply defaults when absent:
-`threshold = 1`, `window_secs = 900`. A present section has exactly these two
-integer keys: threshold in `1..=4294967295`, and a positive whole-second window
-within TOML's signed 64-bit integer range. Reject `[early_data]` with a
+Omit the three gate sections for the recommended `threshold = 1` and
+`window_secs = 900` defaults. A present section requires both integer keys:
+`threshold` in `1..=4294967295` and a positive whole-second `window_secs`
+within TOML's signed 64-bit range.
+An explicit invalid value is never replaced with the default. These windows
+count tripwire facts; they do not configure DNS, setup, relay or shutdown
+deadlines. Reject `[early_data]` with a
 diagnostic naming the section: early data cannot select Block All.
 See [All-scope gates](#all-scope-gates) for what each class counts.
 
@@ -201,6 +235,11 @@ verify the TLS signature. A certificate outside its NotBefore/NotAfter window
 does not fail pin validation solely for that reason; it records an `ep` fact.
 No pin changes at runtime. A handshake or identity failure counts as a
 connection failure and never falls back to cleartext.
+
+The current DoT crypto provider supports only classical key exchange.
+TLS 1.3, a valid pin, and `require_pqc_offer` do not make a resolver
+connection post-quantum. There is no active hybrid DoT configuration key;
+see the [provider intake](#hybrid-dot-provider-intake).
 
 Use one reusable connection and one outstanding query. At each completed
 nonblocking connect, assert that the socket peer matches the active resolver
@@ -695,7 +734,7 @@ delivery receipt. No fallback sink is used.
 ### I. Security & Authorization Invariants
 
 - **The Destination-Binding Invariant:** An upstream tunnel connection may be opened only for an approved CONNECT hostname that is a valid FQDN, not an IPv4/IPv6 literal, on the allowlist entry's TCP port (1 through 65535). At each connection attempt, the destination address must come from a positive binding in that ordinal's current DNS cache that no later publication has replaced or evicted. It must be admissible at the owner clock under the address policy, freshness or permitted stale-serving window, absolute retirement deadline, and the ordinal's DNS assurance requirement. The selected peer remains fixed for that tunnel.
-- **The Authorization-Before-Forwarding Invariant:** No client tunnel bytes, including ClientHello, are forwarded until the complete ClientHello passes validation and its mandatory SNI contains a valid, nonempty FQDN whose normalized value equals the approved CONNECT hostname's normalized value. No upstream bytes are forwarded before the [forwarding gate](#protocol-contract) opens. Upstream data, EOF, or reset observed through actual I/O while it is closed terminates setup without forwarding or logging upstream bytes. A successful CONNECT response alone does not authorize forwarding in either direction.
+- **The Authorization-Before-Forwarding Invariant:** No client tunnel bytes, including ClientHello, are forwarded until the complete ClientHello passes the [TLS ClientHello profile](#tls-clienthello-profile), including the [strict offer check](#optional-post-quantum-key-exchange-offer) when enabled, and its mandatory SNI contains a valid, nonempty FQDN whose normalized value equals the approved CONNECT hostname's normalized value. No upstream bytes are forwarded before the [forwarding gate](#protocol-contract) opens. Upstream data, EOF, or reset observed through actual I/O while it is closed terminates setup without forwarding or logging upstream bytes. A successful CONNECT response alone does not authorize forwarding in either direction.
 - **The Fail-Closed Invariant:** Malformed or unsupported input, ambiguous identity, DNS failure, and resource exhaustion cannot skip authorization checks or enable permissive fallback. A failed exchange grants no new authorization. An existing positive binding may be used only while fresh or explicitly stale-servable and still admissible for its ordinal; failure cannot extend its address or proof deadlines or revive a replaced, evicted, or retired binding.
 
 ### II. Memory & Resource Invariants
@@ -1058,6 +1097,12 @@ timer framework, endpoint, or post-boot first-party allocation seam is added.
   still need more input; the fourth rejects with no further input.
   Repeat with a total of 16384: it still needs more input, without acceptance or
   forwarding. The outcome at each boundary must not depend on the TCP read splits.
+- **Hybrid offer:** With the flag omitted or false, keep existing decisions
+  unchanged. Reject non-boolean or per-entry flags at boot.
+  With it true, check an exact hybrid-only offer and refusal of missing or
+  mixed groups, missing, wrongly sized or mismatched shares, and the TLS
+  `pre_shared_key` and `early_data` extensions. On denial, even with `notify`,
+  the upstream peer must receive no bytes and the JA4 baseline must not change.
 - **Lifecycle deadlines:** Check each timer's start, end, and reset events immediately before, at, and after expiry, including delayed timer handling and overlapping deadlines. Exercise connect retries clipped to setup, gate opening at expiry, idle resets by writes in either direction but not reads or readiness, and second EOF/SIGTERM without extension. Verify normal draining and deadline-forced closure with buffered bytes remaining.
 - **DNS classification:** Exercise direct and complete CNAME positive answers, self-zone and explicitly declared cross-suffix targets, unrelated-zone rejection, and wrong-family records, eight-link acceptance, nine-link rejection, loops, conflicting CNAME targets, CNAME/address coexistence, and answer-section provenance. Check direct and CNAME-terminal NXDOMAIN/NODATA with AA both clear and set; NODATA requires a valid covering SOA and evicts only the queried type on publication. Reject malformed or contradictory negatives, ambiguous or non-covering SOAs, referrals, incomplete chains, empty NOERROR without SOA, and answer-section DNAME including synthesized CNAME responses. Verify SOA TTL/MINIMUM scheduling at the fixed bounds, immediate eviction despite positive stale grace, zero-cacheable-binding replacement, and no revival after negative TTL expiry or obsolete work. No classification may trigger CNAME follow-up or endpoint substitution; corroboration is the separate isolated incident probe. Test pointer loops, self and forward pointers, reserved label types, label and name length limits, RDLENGTH mismatches, trailing bytes, and QDCOUNT other than 1.
 - **NXDOMAIN publication:** Seed both families for the same hostname on two
@@ -1120,7 +1165,8 @@ and `src/log/tests.rs::logging_worst_case_record_per_kind_fits_the_slot_with_mar
 
 ## Open TODO — deferred intakes and architecture work
 
-Authorized 2026-10-31. This section is a work list, not a behavioural clause: it amends no
+The original intakes were authorized 2026-10-31; the hybrid DoT intake is a
+v0.2.0 work item. This section is a work list, not a behavioural clause: it amends no
 rule above and nothing in it is implemented. Each item names the seam it must land in and the
 decision that has to be taken before it can.
 
@@ -1134,6 +1180,23 @@ on the resolver operator's schedule. If an operator retains an inert unpinned
 placeholder, place it last so it does not spend the startup budget ahead of
 usable resolvers. This is placement guidance, not a parser rejection or a
 working fallback.
+
+### Hybrid DoT provider intake
+
+Alumina is the TLS client for DoT, so it can enforce a **negotiated** group
+here, unlike in a tunnel. The approved rustls `ring` provider has no
+`X25519MLKEM768`. Before introducing a resolver mode, review the candidate
+provider and its build dependencies **before execution**; demonstrate static
+linkage, fixed resource and deadline bounds, and allocation behavior through
+fresh setup, reuse, retirement and shutdown.
+
+Qualification requires a real TLS 1.3 exchange restricted to `X25519MLKEM768`,
+checking the negotiated group and peer identity before sending DNS bytes.
+Prove classical-only resolvers fail without an ordinary TLS, PSK-only,
+early-data, or plaintext fallback, also on retry, relocation and probe paths.
+Keep existing pin/name/signature and DNS assurance checks. A preference or
+an advertised group is not sufficient. No provider, switch, or new trust
+anchor is adopted by this intake.
 
 ### Tarpit
 

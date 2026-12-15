@@ -143,7 +143,8 @@ missing derived image as described below.
 `config.example.toml` documents one fixed, non-secret configuration shape: the
 keyed `[allowed_fqdn."<fqdn>:<port>"]` allowlist with its mandatory per-entry
 controls, `[any_illegal]`, the three optional per-class gate bars, and a
-five-entry `IP#fqdn#pin-sha256=<b64>` resolver array. The schema itself is
+five-entry `IP#fqdn#pin-sha256=<b64>` resolver array. The
+global strict hybrid offer flag is shown commented out. The schema itself is
 owned by the spec
 ([§Keyed configuration schema](../alumina-proxy.md#keyed-configuration-schema));
 the `#pin-sha256=` values here are **null-pin syntax placeholders**, not
@@ -170,6 +171,10 @@ bytes before the validated `ClientHello` is flushed upstream** (Barrier B —
 `EarlyUpstreamData` closes the tunnel if the server speaks first). Once the
 gate opens, encrypted application bytes are relayed opaquely, with no ALPN or
 application-protocol inspection (`docs/alumina-proxy.md#design-philosophy--the-exit-gate`, [`#threat-model`](../alumina-proxy.md#threat-model)).
+
+The table assumes the default offer profile. If `require_pqc_offer` is true,
+the client's initial offer must also pass the
+[strict hybrid profile](../alumina-proxy.md#optional-post-quantum-key-exchange-offer).
 
 | Workload | Transport | Against Alumina |
 | --- | --- | --- |
