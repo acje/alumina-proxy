@@ -1926,6 +1926,68 @@ mod monitor_records {
         );
     }
 
+    #[test]
+    fn monitor_fact_totals_exclude_levels_and_detail_losses() {
+        use crate::enforcement::action::DomainOrdinal;
+        use crate::enforcement::monitor::{DnsAnomalyKind, Monitor};
+        use crate::enforcement::policy::AnyIllegalCause;
+
+        let mut m = Monitor::new();
+        m.note_serving_stale();
+        m.note_incident_open();
+        m.note_fact_ja4_change_loss(DomainOrdinal::from_index(0).expect("first ordinal"));
+        m.note_report_drop();
+        m.note_suppressed_detail();
+        m.note_fact_downgrade_to_plain();
+        m.note_fact_downgrade_to_plain();
+        for _ in 0..3 {
+            m.note_fact_probe_relocation();
+        }
+        m.note_fact_dns_anomaly(DnsAnomalyKind::CorroborationConflict);
+        m.note_fact_any_illegal(AnyIllegalCause::Ech);
+        let (mut store, mut file) = file_logstore();
+        assert!(store.monitor_summary(7, &mut m), "first summary committed");
+
+        let cause = AnyIllegalCause::HostNotAllowlisted;
+        m.saturate_facts_any_illegal_for_test(cause);
+        m.note_fact_any_illegal(cause);
+        assert_eq!(m.facts_any_illegal(cause), u32::MAX);
+        assert!(
+            store.monitor_summary(8, &mut m),
+            "saturated summary committed"
+        );
+        flush_all(&mut store);
+        let text = String::from_utf8(read_all(&mut file)).unwrap();
+        let mut summaries = text
+            .lines()
+            .filter(|line| line.starts_with("level=info kind=monitor "));
+        for (total, overflow) in [
+            ("facts_total=7", "ofacts=0"),
+            ("facts_total=4294967302", "ofacts=1"),
+        ] {
+            let summary = summaries.next().expect("summary record");
+            for field in [
+                total,
+                overflow,
+                "ss=1",
+                "sn=1",
+                "dx=1",
+                "report_drops=1",
+                "capture_drops=1",
+                "dp=2",
+                "pr=3",
+                "cc=1",
+                "c19=1",
+            ] {
+                assert!(
+                    summary.split_ascii_whitespace().any(|token| token == field),
+                    "missing {field}: {summary}"
+                );
+            }
+        }
+        assert!(summaries.next().is_none());
+    }
+
     #[track_caller]
     fn assert_resolver_and_expired_pin_folds(text: &str) {
         assert!(

@@ -261,8 +261,14 @@ degraded and on that same transition relocates to the next healthy resolver,
 scanning forward with wrap and skipping degraded entries. If none is healthy,
 stay on the last active resolver. A valid published outcome, including a
 validated negative, clears the active resolver's failures. Record one `rd`
-fact per entry to or recovery from degraded state, not per failure. Drain
-pending crossings after the startup window and each serving turn.
+fact per entry to or recovery from degraded state, not per failure.
+
+At the DNS owner handoff, drain pending transport observations from startup
+DNS work and after each serving DNS advance that returns a result. Fold
+crossings into `rd`, typed DNS anomalies into `bv`, `rpm`, `xttl` or `cc`, and
+serving DoT-to-plain relocations into `dp`. Taking these pending counts resets
+them to zero, so a second drain with no new observations adds nothing. Probe
+relocations count separately as `pr`, not as `dp`.
 
 A relocation closes the existing connection before repointing the transport.
 Relocation to a backup arms a 900-second grace. The next eligible exchange
@@ -895,10 +901,21 @@ Tarpit is `Connection`-scope, post-gate, byte-preserving time-only pacing/backpr
 At each due report, attempt a reserved `kind=monitor` summary. Its 13 global
 fields are `facts_total`, `actions_total`, `refusals_total`, `ofacts`,
 `oactions`, `orefusals`, `report_drops`, `oreport_drops`, `capture_drops`,
-`ocapture_drops`, `s0`, `s1`, and `ba`. The `ofacts` flag covers overflow in
-any constituent aggregate fact counter, even if its detail is lost.
-The resolver and JA4 folds below, 19 `c<i>` AnyIllegal cause counters, four
-`unk<i>` unknown-reason counters, and the `dx=<hex>` bitmap are zero-suppressed.
+`ocapture_drops`, `s0`, `s1`, and `ba`.
+
+`facts_total` sums ten event-counter families: AnyIllegal causes, early data,
+unknown reasons, resolver degradation crossings (`rd`), typed DNS anomalies
+(`bv`, `rpm`, `xttl`, `cc`), DoT-to-plain relocations (`dp`), probe relocations
+(`pr`), expired pin-certificate observations (`ep`), JA4 seeds (`js`), and JA4
+changes. Each constituent fact counter saturates without wrapping. Set
+`ofacts` if any constituent fact counter overflows, even if its detail is
+lost. The `ss` and `sn` levels, the `dx` detail-loss bitmap, and the separate
+report and capture drop counters and flags contribute to neither
+`facts_total` nor `ofacts`.
+
+The resolver and JA4 folds below, all 20 AnyIllegal cause counters (`c0`–`c19`,
+with ECH at `c19`), four `unk<i>` unknown-reason counters, and the `dx=<hex>`
+bitmap are zero-suppressed.
 Bit `i` means ordinal `i` lost JA4 detail at the set bound.
 Render the 32-bit bitmap in lowercase hex without leading zeros. These bits
 are latched, not facts counted in the total. Regular reports are event-driven
