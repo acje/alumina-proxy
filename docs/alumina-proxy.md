@@ -636,6 +636,7 @@ These are fixed build-time limits, not optional TOML settings or measured capaci
 | Configuration document / allowlist entries | 16 KiB / 1 through 32 |
 | Worker threads | 1 |
 | Concurrent tunnels, including setup / pending setups | 512 / 128 |
+| Concurrent pending setups per canonical peer | 32, within the global pending limit |
 | Traffic buffers per tunnel slot | Two 128 KiB buffers, one per direction |
 | Total preallocated tunnel traffic storage | 128 MiB |
 | Retained serving workspace (per-slot CONNECT head + two 64 KiB ClientHello inspector buffers + JA4 ClientHello retention) | 512 slots, approximately 76.6 MiB (type-derived parser and inspector storage) |

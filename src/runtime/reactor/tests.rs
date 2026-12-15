@@ -1960,35 +1960,46 @@ mod connect_setup {
 
     #[test]
     fn per_peer_pending_capacity_refuses_with_503() {
-        let port = ephemeral_port();
-        with_serving_stack(port, move |serving| {
-            // Every connection here is the same peer (127.0.0.1), so the
-            // per-peer pending cap is the first admission bound reached; the
-            // global 128-seat budget is exercised across distinct peers at the
-            // Worker level (tunnel::tests).
-            let mut socks = Vec::new();
-            for i in 0..=MAX_PENDING_PER_PEER {
-                socks.push(connect(port));
-                if i % 16 == 15 {
-                    pump(serving, 4);
-                }
-            }
-            pump_until_client_ready(
-                serving,
-                &socks[MAX_PENDING_PER_PEER],
-                "the per-peer capacity 503 body",
-            );
-            let mut last = socks[MAX_PENDING_PER_PEER].try_clone().expect("clone");
-            let body = read_until(&mut last, b"\r\n\r\n");
+        let cfg = config(1).with_kernel_assigned_test_listener();
+        with_serving_stack_cfg(0, cfg, |serving| {
+            let port = serving
+                .listener
+                .as_ref()
+                .expect("proxy listener")
+                .local_addr()
+                .expect("bound proxy address")
+                .port();
+            let clients: Vec<_> = (0..31).map(|_| connect(port)).collect();
+            pump_until_seats(serving, 31, "admit the first 31 pending setups");
+            let accepted = connect(port);
+            pump_until_seats(serving, 32, "admit the literal 32nd setup");
+            let peer = accepted.local_addr().expect("32nd client address");
             assert!(
-                body.starts_with(b"HTTP/1.1 503"),
-                "the setup past the per-peer pending cap must receive the capacity 503, got {body:?}"
+                serving.slots.iter().any(|slot| {
+                    slot.stage == SlotStage::ReadingConnect
+                        && slot.handle.is_some()
+                        && slot
+                            .client
+                            .as_ref()
+                            .and_then(|client| client.peer_addr().ok())
+                            == Some(peer)
+                }),
+                "the literal 32nd client must own a live pending setup"
+            );
+            let mut refused = connect(port);
+            pump_until_client_ready(serving, &refused, "the literal 33rd client's capacity 503");
+            let wire = read_until(&mut refused, b"no capacity\n");
+            assert_eq!(
+                wire,
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 12\r\n\r\nno capacity\n",
+                "the literal 33rd same-peer setup must receive the existing capacity 503"
             );
             assert_eq!(
-                serving.storage().occupied(),
-                MAX_PENDING_PER_PEER,
-                "exactly one peer's per-peer pending seats are occupied"
+                (serving.storage().pending(), serving.storage().occupied()),
+                (32, 32),
+                "all 32 setups must remain pending and occupied, below the global cap"
             );
+            drop((clients, accepted));
         });
     }
 
