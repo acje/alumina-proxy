@@ -4607,6 +4607,93 @@ mod dialing {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_nonlistener_refusal_redecides_before_deadline() {
+        const EXPECTED: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 22\r\n\r\nno resolved addresses\n";
+        let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("witness listener");
+        let anchor = listener.local_addr().unwrap();
+        let budget = Duration::from_secs(1);
+        let mut c = TcpStream::connect_timeout(&anchor, budget).expect("witness client");
+        listener.set_nonblocking(true).unwrap();
+        let (mut peer, accepted) = listener.accept().expect("witness peer");
+        let target = c.local_addr().unwrap();
+        assert_eq!(accepted, target);
+        assert_ne!(target, anchor);
+        assert_eq!(target.ip(), anchor.ip());
+        let mut qualify = move |pulse: &[u8; 1]| {
+            assert_eq!(listener.local_addr().unwrap(), anchor);
+            for (stream, local, remote) in [(&c, target, anchor), (&peer, anchor, target)] {
+                assert_eq!(stream.local_addr().unwrap(), local);
+                assert_eq!(stream.peer_addr().unwrap(), remote);
+                stream.set_read_timeout(Some(budget)).unwrap();
+                stream.set_write_timeout(Some(budget)).unwrap();
+            }
+            let mut echo = [0];
+            c.write_all(pulse).unwrap();
+            peer.read_exact(&mut echo).unwrap();
+            peer.write_all(&echo).unwrap();
+            c.read_exact(&mut echo).unwrap();
+            assert_eq!(&echo, pulse);
+            let bind = StdListener::bind(target).expect_err("competing listener must not bind P");
+            assert_eq!(bind.kind(), io::ErrorKind::AddrInUse);
+            let refusal = TcpStream::connect_timeout(&target, budget)
+                .expect_err("independent probe must not connect to P");
+            let expected = (io::ErrorKind::ConnectionRefused, Some(libc::ECONNREFUSED));
+            assert_eq!((refusal.kind(), refusal.raw_os_error()), expected);
+            eprintln!("qualified P={target}, L={anchor}: bind={bind:?}, probe={refusal:?}");
+        };
+        let cfg = config_pair(1, target.port()).with_kernel_assigned_test_listener();
+        with_serving_stack_cfg(0, cfg, move |serving| {
+            qualify(b"a");
+            let entry = serving.listener.as_ref().unwrap().local_addr().unwrap();
+            assert_ne!(entry, target);
+            let mut client = TcpStream::connect_timeout(&entry, budget).expect("setup client");
+            pump_until_admitted(serving, "real setup client");
+            let head = format!("CONNECT sub.example.org:{} HTTP/1.1\r\n\r\n", target.port());
+            let slot = &mut serving.slots[0];
+            assert_eq!(
+                slot.client.as_ref().unwrap().peer_addr().unwrap(),
+                client.local_addr().unwrap()
+            );
+            slot.parser.feed(head.as_bytes()).expect("head feed");
+            assert!(slot.parser.result().expect("complete head").is_ok());
+            slot.gate.on_connect_head(head.len());
+            let handle = enter_retry_seam_dialing(serving, target.port());
+            let setup = serving
+                .storage()
+                .setup_deadline(&handle)
+                .expect("admitted setup deadline");
+            serving.slots[0].handle = Some(handle);
+            serving
+                .dial(0, NumericAddr::V4(Ipv4Addr::LOCALHOST))
+                .expect("real nonblocking dial");
+            let slot = &serving.slots[0];
+            assert!(slot.stage == SlotStage::Dialing && slot.upstream.is_some());
+            let attempt = slot.connect_deadline.expect("original connect deadline");
+            assert!(attempt.limit() <= setup.limit());
+            pump_until(serving, "refusal and seat release", |serving| {
+                assert!(
+                    !attempt.is_expired(Instant::now()),
+                    "failure must precede expiry"
+                );
+                serving.storage().occupied() == 0
+            });
+            let mut response = [0; EXPECTED.len()];
+            client.set_read_timeout(Some(budget)).unwrap();
+            client.read_exact(&mut response).expect("complete 502");
+            assert_eq!(response.as_slice(), EXPECTED);
+            assert_eq!(client.read(&mut [0]).expect("refusal EOF"), 0);
+            assert!(serving.slots[0].handle.is_none());
+            assert!(
+                !attempt.is_expired(Instant::now()),
+                "complete response before expiry"
+            );
+            eprintln!("502 and released seat before {attempt:?}, setup deadline {setup:?}");
+            qualify(b"z");
+        });
+    }
+
     #[test]
     /// A closed upstream port for all four A bindings consumes the full slot
     /// attempt budget through the real run loop and pins the "upstream connection
