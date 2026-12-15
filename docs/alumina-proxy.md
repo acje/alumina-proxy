@@ -240,11 +240,6 @@ does not fail pin validation solely for that reason; it records an `ep` fact.
 No pin changes at runtime. A handshake or identity failure counts as a
 connection failure and never falls back to cleartext.
 
-The default production Linux build for `aarch64-unknown-linux-musl` must exclude
-Rustls's `tls12` feature. Verify this in the locked, resolved production feature
-graph for that target, excluding dev and test-harness features. Negotiating
-TLS 1.3 alone does not establish this build requirement.
-
 The current DoT crypto provider supports only classical key exchange.
 TLS 1.3, a valid pin, and `require_pqc_offer` do not make a resolver
 connection post-quantum. There is no active hybrid DoT configuration key;
