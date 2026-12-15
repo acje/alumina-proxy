@@ -1297,6 +1297,8 @@ pub struct StartupDns {
     /// while no corroboration exchange is in flight or after it concludes.
     corroboration_outcome: Option<PublishedKind>,
     #[cfg(test)]
+    resolver_loopback_for_test: Option<[SocketAddr; 2]>,
+    #[cfg(test)]
     poll_ticks: u64,
     #[cfg(test)]
     force_write: Option<WriteForce>,
@@ -1403,6 +1405,8 @@ impl StartupDns {
             corroboration_pending: None,
             corroboration: None,
             corroboration_outcome: None,
+            #[cfg(test)]
+            resolver_loopback_for_test: None,
             #[cfg(test)]
             poll_ticks: 0,
             #[cfg(test)]
@@ -1836,6 +1840,20 @@ impl StartupDns {
     pub(crate) const fn set_peer_for_test(&mut self, addr: SocketAddr) {
         self.addr = addr;
         self.tls_target = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn map_resolver_loopback_for_test(&mut self, peers: [SocketAddr; 2]) {
+        assert_eq!(
+            self.active_resolver.set_len(),
+            peers.len(),
+            "fixture must map both resolvers"
+        );
+        assert!(
+            peers.iter().all(|peer| peer.ip().is_loopback()),
+            "fixture peers must be loopback"
+        );
+        self.resolver_loopback_for_test = Some(peers);
     }
 
     /// Test-only constant seam that forces the monotonic token generation to
@@ -3501,6 +3519,10 @@ impl StartupDns {
         };
         if let Some(resolver) = set.get(self.active_resolver.index()) {
             self.addr = SocketAddr::new(resolver.addr(), resolver.port());
+            #[cfg(test)]
+            if let Some(peers) = self.resolver_loopback_for_test {
+                self.addr = peers[self.active_resolver.index()];
+            }
             self.tls_target = resolver.fqdn().map(|fqdn| TlsTarget {
                 fqdn: *fqdn,
                 pin: resolver.pin().copied(),

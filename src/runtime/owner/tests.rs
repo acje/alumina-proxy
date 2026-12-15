@@ -1999,7 +1999,7 @@ fn corroboration_concludes_through_serving_turns_body() {
 }
 
 fn sink_runtime(port: u16) -> (Runtime, std::fs::File) {
-    let mut storage = ServeStorage::boot(&config(port)).expect("boot storage");
+    let mut storage = ServeStorage::boot(&config(port.max(1))).expect("boot storage");
     let file = test_sink_file();
     *storage.logs_mut() = crate::log::LogStore::with_fd(&file).expect("file sink store");
     let listener =
@@ -2931,6 +2931,81 @@ mod cooperative_dns {
 
 mod probe_sweep {
     use super::*;
+
+    #[test]
+    fn natural_probe_sweep_completion_releases_due_refresh() {
+        thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(natural_probe_sweep_completion_body)
+            .expect("spawn sweep witness")
+            .join()
+            .expect("sweep witness");
+    }
+
+    fn natural_probe_sweep_completion_body() {
+        use crate::dns::transport::tests::{Step, spawn_bounded_responder};
+
+        let probe = spawn_bounded_responder(vec![vec![Step::PositiveA {
+            ttl: 120,
+            octets: [8, 8, 8, 8],
+        }]]);
+        let refresh = spawn_bounded_responder(vec![vec![Step::PositiveAaaa {
+            ttl: 120,
+            octets: [0x26, 6, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        }]]);
+        let peers =
+            [refresh.port(), probe.port()].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let (mut runtime, mut sink) = sink_runtime(0);
+        begin_two_resolver_window(&mut runtime, peers[0]);
+        let storage = runtime.serving.storage_mut();
+        storage.dns_mut().map_resolver_loopback_for_test(peers);
+        storage
+            .schedules_mut()
+            .overwrite_due_at(0, Family::Aaaa, 0)
+            .expect("due refresh");
+        let before = *storage.schedules();
+
+        runtime.turn(Some(Duration::ZERO)).expect("start sweep");
+        assert!(
+            runtime.serving.storage().dns().sweep_active(),
+            "sweep must own the first turn"
+        );
+        assert_eq!(
+            *runtime.serving.storage().schedules(),
+            before,
+            "sweep leaves due refresh untouched"
+        );
+        assert!(
+            turn_until(&mut runtime, Some(Duration::from_millis(5)), 200, |r| {
+                name_published(r, 0, Family::Aaaa)
+            }),
+            "the due refresh must publish after natural sweep completion"
+        );
+        let dns = runtime.serving.storage().dns();
+        assert!(
+            !dns.sweep_active() && !dns.has_active_exchange(),
+            "no sweep or exchange remains"
+        );
+        assert!(
+            !name_published(&runtime, 0, Family::A),
+            "probe answer must not publish"
+        );
+        let logs = drain_sink_text(&mut sink);
+        let mut verdicts = logs
+            .lines()
+            .filter(|line| line.contains("kind=resolver_probe "));
+        let verdict = verdicts.next().expect("natural sweep emits its verdict");
+        assert!(
+            verdict.contains("verdict0=not_probed") && verdict.contains("verdict1=ok"),
+            "unexpected sweep verdict: {verdict}"
+        );
+        assert!(
+            verdicts.next().is_none(),
+            "emit only one sweep verdict record"
+        );
+        probe.finish().expect("join probe responder");
+        refresh.finish().expect("join refresh responder");
+    }
 
     #[test]
     fn due_refresh_is_deferred_while_probe_sweep_owns_the_transport() {
