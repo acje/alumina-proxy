@@ -545,12 +545,34 @@ fn rejects_lowercase_transfer_encoding() {
 
 #[test]
 fn accepts_trailing_dot_connect_and_allowlists() {
-    let head = "CONNECT sub.example.org.:443 HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
-    let req = parse_full(head.as_bytes()).expect("trailing dot normalized away");
+    let cfg = config();
+    let head = b"CONNECT SUB.Example.ORG.:443 HTTP/1.1\r\nHost: other.example:8443\r\nContent-Length: 0\r\n\r\n";
+    let req = parse_full(head).expect("one trailing dot is allowed");
+    assert_eq!(
+        req.hostname(),
+        "sub.example.org",
+        "canonical authority hostname"
+    );
+    assert_eq!(req.port(), 443);
+    assert_eq!(cfg.allowlist_position(req.hostname(), req.port()), Some(0));
+
+    let head = b"CONNECT SUB.Example.ORG.:8443 HTTP/1.1\r\nHost: sub.example.org:443\r\n\r\n";
+    let req = parse_full(head).expect("different valid port still parses");
     assert_eq!(req.hostname(), "sub.example.org");
-    assert!(
-        is_allowlisted(&req, config().allowlist()),
-        "normalized trailing-dot hostname must still authorize against the allowlist"
+    assert_eq!(req.port(), 8443);
+    assert_eq!(
+        cfg.allowlist_position(req.hostname(), req.port()),
+        None,
+        "normalizing the authority host does not change the required port"
+    );
+
+    let head = b"CONNECT SUB.Example.ORG..:443 HTTP/1.1\r\n\r\n";
+    assert_eq!(
+        parse_full(head),
+        Err(ConnectError::InvalidHostname {
+            detail: "hostname is not a lowercase ASCII FQDN",
+        }),
+        "removing one trailing dot must not legalize a second"
     );
 }
 

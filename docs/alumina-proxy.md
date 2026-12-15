@@ -75,7 +75,11 @@ CONNECT headers and ClientHello are parsed incrementally with separate byte limi
 
 Alumina's own configuration is strict; client input is accepted where variants have a single meaning and rejected where interpretation could differ.
 
-- **Accept:** any hostname case, compared in lowercase; `Content-Length: 0`. Ignore all other headers, including `Host` and `Proxy-Authorization`.
+- **Accept:** ASCII hostname case variants and one optional trailing dot on the
+  CONNECT authority host. Compare that host after ASCII lowercasing and removal
+  of at most one trailing dot; the result must still be a valid FQDN. Accept
+  `Content-Length: 0`. Ignore all other headers, including `Host` and
+  `Proxy-Authorization`.
 - **Reject:** a destination port of `0`, a leading-zero or non-numeric port, a port above `65535`, or a `<fqdn>:<port>` pair whose hostname or port does not exactly match one allowlisted entry; nonzero `Content-Length`, any `Transfer-Encoding`, any line ending other than CRLF (including bare CR and bare LF), and obs-fold.
 - **Head bound and canonical `Content-Length`:** A head may contain at most 16 header fields within the existing 8 KiB bound. If `Content-Length` is present, only the canonical value `0` is accepted; `00` is malformed.
 - **Parse discriminants:** A request line that is not exactly three whitespace-separated tokens is `MalformedRequestLine`; a method other than `CONNECT` is `MethodNotConnect`; an HTTP version other than `HTTP/1.1` is `UnsupportedVersion`; a target that is not authority-form `host:port` — starting with `/`, `*`, or a `scheme://` prefix, or lacking a colon — is `TargetNotAuthorityForm`; and a head exceeding 16 header fields is `TooManyHeaderLines`.
