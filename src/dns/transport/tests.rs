@@ -1032,6 +1032,95 @@ fn fill_frame(transport: &mut StartupDns, msg: &[u8]) {
     transport.msglen = Some(msg.len());
 }
 
+#[test]
+fn joint_nxdomain_recovery_uses_one_publication_second() {
+    use crate::dns::{publication::ObservationPhase, schedule::TypeIncident};
+
+    let cfg = config();
+    let fqdn = cfg.allowlist().get(0).expect("first allowlisted name");
+    for class in [ExchangeClass::Serving, ExchangeClass::Startup] {
+        let mut transport = seeded_bailiwick_transport();
+        let mut cache = Cache::new(2).expect("fixture cache");
+        let mut schedules = Schedules::new(2).expect("fixture schedules");
+        let mut next_open = 3607;
+        let opened = Family::ALL.map(|family| {
+            transport.now0 = next_open;
+            transport
+                .note_failure(
+                    &fixture_exchange(0, family, class),
+                    &mut schedules,
+                    FailureReason::Connect,
+                )
+                .expect("open the family incident");
+            let _ = transport.take_incident_notes();
+            let Some(TypeIncident::Open { opened_at, .. }) = schedules.incident(0, family) else {
+                panic!("the failure must leave {family:?} in incident");
+            };
+            next_open = opened_at + 4;
+            opened_at
+        });
+        transport.now0 = next_open + 3600;
+        transport.active_resolver = transport.active_resolver.with_index(1).expect("backup");
+        transport.repoint_to_active();
+        let mut ex = fixture_exchange(0, Family::A, class);
+        ex.step = ExchangeStep::Receiving;
+        let mut query = [0; QUERY_BUF_LEN];
+        let len = wire::build_query(fqdn, ex.family, ex.tid, &mut query).expect("fixture query");
+        let reply = respond_for(&query[..len], &Step::NxdomainWithSoa { ttl: 300, min: 60 })
+            .expect("NXDOMAIN reply");
+        fill_frame(&mut transport, &reply);
+        transport.active = Some(ex);
+
+        let mut publication_second = None;
+        let result = transport
+            .advance_exchange_observed(
+                fqdn,
+                &mut cache,
+                &mut schedules,
+                &mut |phase, _, _, secs, _| {
+                    if phase == ObservationPhase::AfterCommit {
+                        assert!(publication_second.replace(secs).is_none());
+                    }
+                },
+            )
+            .expect("settle the framed reply");
+        assert!(matches!(
+            result,
+            TurnResult::Published(PublishedKind::Negative)
+        ));
+        for family in Family::ALL {
+            assert_eq!(schedules.incident(0, family), Some(TypeIncident::Closed));
+            assert_eq!(transport.last_failure_origin(0, family), Some(0));
+        }
+
+        let notes = transport.take_incident_notes();
+        if class == ExchangeClass::Serving {
+            let secs = publication_second.expect("serving publication second");
+            let [a, aaaa] = opened;
+            assert_eq!(
+                notes,
+                [(Family::A, a), (Family::Aaaa, aaaa)].map(|(family, start)| {
+                    Some(IncidentNote::Recovered {
+                        ordinal: 0,
+                        family,
+                        duration: secs - start,
+                        resolver: Some(1),
+                    })
+                }),
+                "both durations end at the one publication second and name the recovery actor"
+            );
+        } else {
+            assert_eq!(publication_second, None);
+            assert_eq!(
+                notes,
+                [None, None],
+                "startup recovery notices are suppressed"
+            );
+        }
+        assert_eq!(transport.take_incident_notes(), [None, None]);
+    }
+}
+
 /// Test-only derived route: an active resolver at `index` over a validated
 /// non-empty `ResolverSet` of exactly `len` resolvers (1..=`MAX_RESOLVERS`) — the
 /// set length comes from the set, never from a scalar `ActiveResolver`
