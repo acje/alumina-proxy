@@ -320,7 +320,7 @@ impl IncidentReport {
     }
 
     /// Opens the reporting window for `name` when it first enters an incident:
-    /// the first window starts at `now` and per-window counters reset. A
+    /// the first window starts at `opened_at` and per-window counters reset. A
     /// window already open is never restarted when the
     /// other type fails or recovers (§Configuration & DNS). The passed
     /// per-family incident snapshot (from the schedule) refreshes the sticky
@@ -328,10 +328,21 @@ impl IncidentReport {
     /// `opened_at`, latest reason, and paired captured origin. At rotation,
     /// only families opened before the captured end can refresh that capture.
     /// A recovery mid-window does not erase the window's incident activity.
+    #[cfg(test)]
     pub(crate) fn note_incident_open(
         &mut self,
         name: usize,
         now: u64,
+        incident: [IncidentSnapshot; 2],
+    ) {
+        self.note_incident_observed(name, now, now, incident);
+    }
+
+    pub(crate) fn note_incident_observed(
+        &mut self,
+        name: usize,
+        now: u64,
+        opened_at: u64,
         incident: [IncidentSnapshot; 2],
     ) {
         let nr = &mut self.names[name];
@@ -339,7 +350,7 @@ impl IncidentReport {
             nr.rotate_with_incidents(now, incident);
         } else {
             nr.window_open = true;
-            nr.window_start = now;
+            nr.window_start = opened_at;
             nr.reset_window_counters();
         }
         for (saved, observed) in nr.incident.iter_mut().zip(incident) {

@@ -797,14 +797,14 @@ impl ServeStorage {
     /// even when enqueueing fails.
     pub(crate) fn report_incident_if_due(&mut self, now: Instant) {
         let secs = self.cache_secs(now);
-        self.note_open_incidents(secs);
+        self.note_open_incidents(secs, None);
         self.rotate_and_emit_summaries(secs);
         self.reconcile_eligible_names(secs);
         self.close_recovered_windows(secs);
     }
 
     /// Opens a window for every name already in incident, seeded with its open-time snapshot.
-    fn note_open_incidents(&mut self, secs: u64) {
+    fn note_open_incidents(&mut self, secs: u64, handoff: Option<u64>) {
         for ordinal in 0..self.config.allowlist().len() {
             let in_incident = Family::ALL.iter().any(|&family| {
                 matches!(
@@ -814,10 +814,29 @@ impl ServeStorage {
             });
             if in_incident {
                 let snapshot = self.incident_snapshot(ordinal);
-                self.incident_report
-                    .note_incident_open(ordinal, secs, snapshot);
+                self.observe_incident(ordinal, secs, handoff, snapshot);
             }
         }
+    }
+
+    fn observe_incident(
+        &mut self,
+        ordinal: usize,
+        secs: u64,
+        handoff: Option<u64>,
+        snapshot: [IncidentSnapshot; 2],
+    ) {
+        let opened_at = handoff
+            .or_else(|| {
+                snapshot
+                    .iter()
+                    .flatten()
+                    .map(|(opened_at, _, _)| *opened_at)
+                    .min()
+            })
+            .unwrap_or(secs);
+        self.incident_report
+            .note_incident_observed(ordinal, secs, opened_at, snapshot);
     }
 
     /// Rotates every window at its boundary, then emits pending closed-window error summaries.
@@ -1160,8 +1179,7 @@ impl ServeStorage {
                     self.logs
                         .incident_open(secs, fqdn.as_str(), family, reason.as_str(), resolver);
                     let snapshot = self.incident_snapshot(ordinal);
-                    self.incident_report
-                        .note_incident_open(ordinal, secs, snapshot);
+                    self.observe_incident(ordinal, secs, None, snapshot);
                 }
                 IncidentNote::Recovered {
                     duration, resolver, ..
@@ -1609,6 +1627,9 @@ impl ServeStorage {
             }
         }
         self.emit_startup_records(secs, &report, decision);
+        if matches!(state, StartupState::Serve { .. }) {
+            self.note_open_incidents(secs, Some(secs));
+        }
         Ok(StartupOutcome { state, report })
     }
 

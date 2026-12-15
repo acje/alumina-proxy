@@ -953,6 +953,56 @@ fn owner_path_start_refusal_leaves_typed_token_exhausted_residue() {
 }
 
 #[test]
+fn incident_window_uses_serving_open_or_startup_handoff() {
+    for (opened, handoff, epoch) in [(3607, None, 3607), (12, Some(90), 90)] {
+        let config = config_with_allowance(1, 0).with_kernel_assigned_test_listener();
+        let mut storage = ServeStorage::boot(&config).expect("boot storage");
+        storage
+            .schedules
+            .note_exchange_failure(0, Family::A, opened, FailureReason::Timeout)
+            .expect("open A");
+        let origin = storage.dns().window_start();
+        storage.mount_clock(origin, 0);
+        if let Some(handoff) = handoff {
+            publish_aaaa(&mut storage.cache, 0, handoff, 120);
+            let outcome = storage
+                .settle_startup(0, StartupReport::default(), handoff, false)
+                .expect("settle startup");
+            assert!(
+                outcome.into_listener().is_some(),
+                "serving handoff binds listener"
+            );
+        }
+        assert!(
+            storage.incident_report.take_pending_summary(0).is_none(),
+            "no pre-serving summary"
+        );
+        storage.report_incident_if_due(origin + Duration::from_secs(epoch + 1));
+        storage
+            .schedules
+            .note_exchange_failure(0, Family::Aaaa, epoch + 10, FailureReason::Connect)
+            .expect("open overlapping AAAA");
+        let before = storage.logs().len();
+        storage.report_incident_if_due(origin + Duration::from_secs(epoch + 3599));
+        assert_eq!(storage.logs().len(), before, "no early hourly summary");
+        storage.report_incident_if_due(origin + Duration::from_secs(epoch + 3600));
+        assert_eq!(
+            storage.logs().len(),
+            before + 1,
+            "summary at the original epoch's boundary"
+        );
+        let record = storage.logs().last_record_bytes().expect("hourly record");
+        let text = std::str::from_utf8(record).expect("encoded text");
+        assert!(
+            text.starts_with("level=error kind=incident_summary ")
+                && text.contains(&format!("window_start={epoch} window_end={}", epoch + 3600))
+                && text.contains(&format!("a_start={opened}")),
+            "window epoch must differ from inherited metadata when appropriate: {text}"
+        );
+    }
+}
+
+#[test]
 fn report_incident_if_due_emits_window_summary_through_real_path() {
     let mut storage = booted(1, 0);
     let origin = Instant::now();
