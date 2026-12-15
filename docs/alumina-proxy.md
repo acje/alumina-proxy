@@ -434,16 +434,22 @@ An empty answer section alone is not NODATA. A referral does not become a negati
 
 - Each ordinal has a cache entry per family. Deduplicate eligible numeric
   addresses before publication; one freshness deadline, retirement deadline,
-  and generation govern that family's bindings. Compute freshness from receipt
-  and the earliest supporting CNAME/address TTL, capped at 86400 seconds.
-  Only a raw TTL of zero is promoted to one second for address usability
-  (a deliberate RFC 1035 deviation). Such bindings never serve stale and are
-  due for refresh at the one-second boundary. This promotion is not used for
-  proof. Fresh, stale, and retired state is derived from the clock, not stored.
-- Retain bindings for up to 259200 seconds after freshness expires. Only
-  stale-allowed bindings may authorize a new peer in the separate 3600-second
-  stale-serving window, and only if they meet the current assurance
-  requirement. Check the boundaries immediately before each dial, even if a
+  and generation govern that family's bindings. Let `s` be the raw earliest
+  supporting CNAME/address TTL and `E = clamp(s, 1, 86400)`, in seconds.
+  Compute freshness `F = receipt + E` and retirement `R = F + 259200` with
+  checked addition. If either addition overflows, refuse publication and
+  leave the prior matched entry unchanged. Raw zero TTL gets one second of
+  address freshness (a deliberate RFC 1035 deviation), also used to derive
+  `R`, and is due for refresh at the one-second boundary. It never allows
+  stale use, and the one-second promotion does not apply to proof.
+- For a nonempty entry, derive state from the owner clock: fresh while
+  `now < F`, stale while `F <= now < R`, and retired at `now >= R`. Such an
+  entry is stale-allowed exactly when `s != 0`. In the stale state, it may
+  authorize a new peer only while `now < F + 3600` and the binding meets the ordinal's
+  current assurance requirement. At `F + 3600` the stale-use window closes,
+  even though the unchanged entry's derived state remains stale until `R`.
+  Neither address window extends the query-start-anchored, exclusive proof
+  deadline. Check the boundaries immediately before each dial, even if a
   timer is delayed. Failures, client activity and successful dials cannot
   extend any deadline. A replacement or eviction invalidates earlier bindings
   immediately, within the scope of the [published outcome](#dns-response-outcomes).

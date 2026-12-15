@@ -497,7 +497,7 @@ fn fresh_stale_retired_boundaries_across_receipt_ttls() {
 }
 
 #[test]
-fn servable_serves_fresh_and_stale_within_window_only() {
+fn address_lifetime_separates_freshness_stale_use_and_retirement() {
     let mut cache = Cache::new(1).unwrap();
     let name = NameIndex(0);
     publish_simple(
@@ -507,22 +507,22 @@ fn servable_serves_fresh_and_stale_within_window_only() {
         Generation::INITIAL,
         &[pub_addr()],
         1000,
-        120,
+        30,
     );
     let entry = read(&cache, name, Family::A);
-    let freshness = 1000 + 120;
-    let retirement = freshness + STALE_GRACE;
-    assert!(entry.servable(freshness - 1), "fresh is served");
-    assert!(entry.servable(freshness), "stale at freshness is served");
-    assert!(
-        entry.servable(freshness + STALE_SERVING_WINDOW - 1),
-        "stale just inside the serving window is served"
-    );
-    assert!(
-        !entry.servable(freshness + STALE_SERVING_WINDOW),
-        "stale past the serving window is not served"
-    );
-    assert!(!entry.servable(retirement), "retired is never served");
+    assert_eq!(entry.deadlines(), (Some(1030), Some(260_230)));
+    for (now, state, servable) in [
+        (1029, EntryState::Fresh, true),
+        (1030, EntryState::StaleServing, true),
+        (4629, EntryState::StaleServing, true),
+        (4630, EntryState::StaleServing, false),
+        (260_229, EntryState::StaleServing, false),
+        (260_230, EntryState::Retired, false),
+        (260_231, EntryState::Retired, false),
+    ] {
+        assert_eq!(entry.state(now), state, "address state at {now}");
+        assert_eq!(entry.servable(now), servable, "address use at {now}");
+    }
 }
 
 #[test]
@@ -1006,10 +1006,7 @@ fn freshness_deadline_overflow_leaves_entry_unchanged() {
         cache.publish_positive(&staged),
         Err(CacheError::DeadlineOverflow)
     );
-    let after = read(&cache, name, Family::A);
-    assert_eq!(after.bindings(), before.bindings());
-    assert_eq!(after.deadlines(), before.deadlines());
-    assert_eq!(after.generation(), before.generation());
+    assert_eq!(read(&cache, name, Family::A), before);
 }
 
 #[test]
@@ -1040,10 +1037,7 @@ fn grace_deadline_overflow_leaves_entry_unchanged() {
         cache.publish_positive(&staged),
         Err(CacheError::DeadlineOverflow)
     );
-    let after = read(&cache, name, Family::A);
-    assert_eq!(after.bindings(), before.bindings());
-    assert_eq!(after.deadlines(), before.deadlines());
-    assert_eq!(after.generation(), before.generation());
+    assert_eq!(read(&cache, name, Family::A), before);
 }
 
 #[cfg(feature = "alloc-witness")]
