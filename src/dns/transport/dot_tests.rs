@@ -2602,6 +2602,11 @@ fn retained_dot_peer_eos_retries_once_and_publishes_promptly() {
         "warm DoT exchange publishes"
     );
     assert_eq!(peer.accepts(), 1);
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        0,
+        "a normal warm exchange admits no silent retry"
+    );
 
     let fqdn = cfg.allowlist().get(1).expect("second name");
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2622,6 +2627,11 @@ fn retained_dot_peer_eos_retries_once_and_publishes_promptly() {
     assert!(
         dot.transport.last_failed[1][0].is_none(),
         "no failure origin recorded"
+    );
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        1,
+        "one actual silent retry admission counts exactly once"
     );
     dot.transport.cancel_for_shutdown();
     drop(peer);
@@ -2661,6 +2671,11 @@ fn retained_dot_peer_eos_under_residual_budget_fails_promptly() {
     assert_eq!(dot.transport.reply_octets, 0, "no reply octets");
     let once = ResolverDegradation::Healthy { consecutive: 1 };
     assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        0,
+        "a fast-failed first EOS under residual budget counts no silent retry"
+    );
     dot.transport.cancel_for_shutdown();
     drop(peer);
 }
@@ -2689,6 +2704,11 @@ fn fresh_dot_peer_eos_fails_promptly() {
     assert_eq!(dot.transport.reply_octets, 0, "no reply octets");
     let once = ResolverDegradation::Healthy { consecutive: 1 };
     assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        0,
+        "a fresh first EOS counts no silent retry"
+    );
     dot.transport.cancel_for_shutdown();
     drop(peer);
 }
@@ -2730,6 +2750,11 @@ fn dot_peer_eos_second_eos_after_retry_is_counted_promptly() {
     assert_eq!(dot.transport.token_gen, 2, "only one redial token");
     let once = ResolverDegradation::Healthy { consecutive: 1 };
     assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        1,
+        "only the first actual retry counts; the second EOS is a counted failure"
+    );
     dot.transport.cancel_for_shutdown();
     drop(peer);
 }
@@ -2775,6 +2800,11 @@ fn dot_peer_eos_after_partial_reply_fails_promptly() {
     );
     let once = ResolverDegradation::Healthy { consecutive: 1 };
     assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        0,
+        "a reply-byte-seen first EOS counts no silent retry"
+    );
     dot.transport.cancel_for_shutdown();
     drop(peer);
 }
@@ -2839,6 +2869,93 @@ fn probe_peer_eos_held_alert_fails_promptly_preserving_accounting() {
     assert_eq!(
         dot.transport.degradations[0], once,
         "probe failure counted once"
+    );
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        0,
+        "a probe EOS never counts a silent retry"
+    );
+    dot.transport.cancel_for_shutdown();
+    drop(peer);
+}
+
+#[test]
+fn retained_dot_peer_eos_retry_counts_once_per_later_exchange() {
+    use PeerScript::{HalfClose, Positive};
+    let peer = spawn_scripted_responder(
+        GOOD_CERT,
+        GOOD_KEY,
+        vec![
+            vec![Positive, HalfClose],
+            vec![Positive, HalfClose],
+            vec![Positive],
+        ],
+    );
+    let cfg = dot_config(&pinned_resolver());
+    let mut dot = DotExchange::new(&cfg, peer.port());
+    let warm_name = cfg.allowlist().get(0).expect("warm name");
+    let warm_deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(warm_name, 0, warm_deadline);
+    assert!(
+        matches!(
+            dot.drive(warm_name, warm_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "warm DoT exchange publishes"
+    );
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        0,
+        "the warm exchange admits no silent retry"
+    );
+    let fqdn = cfg.allowlist().get(1).expect("second name");
+    let first_deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(fqdn, 1, first_deadline);
+    assert!(
+        matches!(
+            dot.drive(fqdn, first_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "the first held-open close_notify retries and publishes"
+    );
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        1,
+        "the first exchange counts exactly one retry admission"
+    );
+    let second_deadline = Instant::now() + Duration::from_secs(3);
+    let name_index = dot.cache.name_index(1).expect("second-name index");
+    let generation = dot
+        .cache
+        .generations_before_query(name_index, Family::A)
+        .expect("the cache snapshots the advanced generation before the later exchange");
+    dot.transport
+        .start_exchange(
+            fqdn,
+            Family::A,
+            1,
+            second_deadline,
+            generation,
+            ExchangeClass::Startup,
+        )
+        .expect("the later exchange starts");
+    assert!(
+        matches!(
+            dot.drive(fqdn, second_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "the second held-open close_notify in a later exchange retries and publishes"
+    );
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        1,
+        "the later exchange's retry counts once, not per connection or per EOS"
+    );
+    assert_eq!(peer.accepts(), 3, "two silent redials across two exchanges");
+    assert_eq!(
+        dot.transport.take_silent_eos_retries(),
+        0,
+        "draining resets the pending retry count"
     );
     dot.transport.cancel_for_shutdown();
     drop(peer);

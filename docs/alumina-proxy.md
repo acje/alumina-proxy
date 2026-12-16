@@ -922,11 +922,12 @@ fields are `facts_total`, `actions_total`, `refusals_total`, `ofacts`,
 `oactions`, `orefusals`, `report_drops`, `oreport_drops`, `capture_drops`,
 `ocapture_drops`, `s0`, `s1`, and `ba`.
 
-`facts_total` sums ten event-counter families: AnyIllegal causes, early data,
+`facts_total` sums eleven event-counter families: AnyIllegal causes, early data,
 unknown reasons, resolver degradation crossings (`rd`), typed DNS anomalies
 (`bv`, `rpm`, `xttl`, `cc`), DoT-to-plain relocations (`dp`), probe relocations
-(`pr`), expired pin-certificate observations (`ep`), JA4 seeds (`js`), and JA4
-changes. Each constituent fact counter saturates without wrapping. Set
+(`pr`), silent peer-EOS retry admissions (`er`), expired pin-certificate
+observations (`ep`), JA4 seeds (`js`), and JA4 changes. Each constituent fact
+counter saturates without wrapping. Set
 `ofacts` if any constituent fact counter overflows, even if its detail is
 lost. The `ss` and `sn` levels, the `dx` detail-loss bitmap, and the separate
 report and capture drop counters and flags contribute to neither
@@ -949,6 +950,7 @@ The following resolver and JA4 folds are emitted in this order when nonzero:
 | `sn` | Number of ordinals with sustained-negative incidents |
 | `dp` | Serving DoT-to-plain relocations; unreachable in validated homogeneous sets, never incremented by a sweep |
 | `pr` | Post-window probe relocations |
+| `er` | Silent peer-EOS retry admissions: one per actual restart admission on a retained startup or serving transport, never a counted failure or fast-fail |
 | `ep` | Pinned certificates observed outside their validity window |
 | `js` | JA4 row seeds, at most one per ordinal |
 | `bv` | CNAME bailiwick violations |

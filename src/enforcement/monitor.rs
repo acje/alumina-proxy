@@ -17,6 +17,7 @@ pub struct FactCounters {
     pub(crate) dns_anomaly: [SaturatingCounter; DnsAnomalyKind::COUNT],
     pub(crate) downgrade_to_plain: SaturatingCounter,
     pub(crate) probe_relocations: SaturatingCounter,
+    pub(crate) silent_eos_retries: SaturatingCounter,
     pub(crate) expired_pin_certs: SaturatingCounter,
     pub(crate) ja4_change: [SaturatingCounter; ALLOWLIST_MAX],
     pub(crate) ja4_change_loss: [bool; ALLOWLIST_MAX],
@@ -35,6 +36,7 @@ impl Default for FactCounters {
             dns_anomaly: std::array::from_fn(|_| SaturatingCounter::new()),
             downgrade_to_plain: SaturatingCounter::new(),
             probe_relocations: SaturatingCounter::new(),
+            silent_eos_retries: SaturatingCounter::new(),
             expired_pin_certs: SaturatingCounter::new(),
             ja4_change: std::array::from_fn(|_| SaturatingCounter::new()),
             ja4_change_loss: [false; ALLOWLIST_MAX],
@@ -249,6 +251,15 @@ impl Monitor {
         self.dirty = true;
     }
 
+    /// Counts one actual silent peer-EOS retry admission (`er=`), noted by the
+    /// serving storage when the DNS transport drains a retry. The counter is an
+    /// event fold like `dp`/`pr`, never a latched level, and increments only
+    /// when the transport restarts after a verified stale-retirement decision.
+    pub(crate) const fn note_fact_silent_eos_retry(&mut self) {
+        self.facts.silent_eos_retries.bump();
+        self.dirty = true;
+    }
+
     /// Counts one pin-matching certificate whose Not-Before/Not-After window
     /// excluded the handshake instant (`ep=`), noted by the serving storage
     /// when the DNS transport drains a warning (RT-007). The counter is an
@@ -452,6 +463,14 @@ impl Monitor {
         self.facts.probe_relocations.overflow()
     }
 
+    pub(crate) const fn facts_silent_eos_retries(&self) -> u32 {
+        self.facts.silent_eos_retries.value()
+    }
+
+    pub(crate) const fn facts_silent_eos_retries_overflow(&self) -> bool {
+        self.facts.silent_eos_retries.overflow()
+    }
+
     pub(crate) const fn facts_expired_pin_certs(&self) -> u32 {
         self.facts.expired_pin_certs.value()
     }
@@ -486,6 +505,7 @@ impl Monitor {
                 .sum::<u64>()
             + u64::from(self.facts.downgrade_to_plain.value())
             + u64::from(self.facts.probe_relocations.value())
+            + u64::from(self.facts.silent_eos_retries.value())
             + u64::from(self.facts.expired_pin_certs.value())
             + u64::from(self.facts.ja4_seed.value())
             + self
@@ -617,6 +637,12 @@ impl Monitor {
     }
 
     #[cfg(test)]
+    pub(crate) const fn saturate_facts_silent_eos_retries_for_test(&mut self) {
+        self.facts.silent_eos_retries.saturate_for_test();
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn saturate_all_for_test(&mut self) {
         self.saturate_metrics_for_test();
         for _ in 0..CAPTURE_DETAIL_LEN {
@@ -678,6 +704,7 @@ impl Monitor {
         self.facts.resolver_degraded.saturate_for_test();
         self.facts.downgrade_to_plain.saturate_for_test();
         self.facts.probe_relocations.saturate_for_test();
+        self.facts.silent_eos_retries.saturate_for_test();
         self.facts.expired_pin_certs.saturate_for_test();
     }
 

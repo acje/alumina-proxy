@@ -854,7 +854,7 @@ fn write_monitor_globals(w: &mut Entry<'_>, monitor: &Monitor) -> bool {
 }
 
 fn monitor_any_fact_overflow(monitor: &Monitor) -> bool {
-    let overflows: [fn(&Monitor) -> bool; 10] = [
+    let overflows: [fn(&Monitor) -> bool; 11] = [
         Monitor::facts_any_illegal_overflow,
         Monitor::facts_early_data_overflow,
         Monitor::facts_unknown_overflow,
@@ -862,6 +862,7 @@ fn monitor_any_fact_overflow(monitor: &Monitor) -> bool {
         Monitor::facts_dns_anomaly_overflow,
         Monitor::facts_downgrade_to_plain_overflow,
         Monitor::facts_probe_relocations_overflow,
+        Monitor::facts_silent_eos_retries_overflow,
         Monitor::facts_expired_pin_certs_overflow,
         Monitor::facts_ja4_change_overflow,
         Monitor::facts_ja4_seed_overflow,
@@ -870,12 +871,13 @@ fn monitor_any_fact_overflow(monitor: &Monitor) -> bool {
 }
 
 fn write_monitor_scoped_folds(w: &mut Entry<'_>, monitor: &Monitor) -> bool {
-    let folds: [(&[u8], u64); 11] = [
+    let folds: [(&[u8], u64); 12] = [
         (&b"rd"[..], u64::from(monitor.facts_resolver_degraded())),
         (&b"ss"[..], u64::from(monitor.serving_stale())),
         (&b"sn"[..], u64::from(monitor.sustained_negatives())),
         (&b"dp"[..], u64::from(monitor.facts_downgrade_to_plain())),
         (&b"pr"[..], u64::from(monitor.facts_probe_relocations())),
+        (&b"er"[..], u64::from(monitor.facts_silent_eos_retries())),
         (&b"ep"[..], u64::from(monitor.facts_expired_pin_certs())),
         (&b"js"[..], u64::from(monitor.facts_ja4_seed())),
         (

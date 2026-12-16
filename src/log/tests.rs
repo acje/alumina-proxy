@@ -2173,6 +2173,10 @@ mod monitor_records {
             "the saturated ja4-seed fold is emitted: {text}"
         );
         assert!(
+            text.contains(" er=4294967295"),
+            "the saturated silent-EOS-retry fold fits the summary slot: {text}"
+        );
+        assert!(
             text.contains(" d31p=\"cb007101\""),
             "saturation keys the latest-overflow peer IP to the last ordinal: {text}"
         );
@@ -2527,6 +2531,73 @@ mod monitor_edges {
         assert!(
             !text.contains("pr="),
             "a zero probe-relocation fold stays zero-suppressed: {text}"
+        );
+    }
+
+    #[test]
+    fn logging_monitor_emits_silent_eos_retries_when_nonzero() {
+        use crate::enforcement::monitor::Monitor;
+        let mut m = Monitor::new();
+        m.note_fact_silent_eos_retry();
+        m.note_fact_silent_eos_retry();
+        let (mut store, mut file) = file_logstore();
+        assert!(store.monitor_summary(7, &mut m), "summary committed");
+        flush_all(&mut store);
+        let text = String::from_utf8(read_all(&mut file)).unwrap();
+        assert!(
+            text.contains(" er=2"),
+            "the silent-EOS-retry fact key carries its fold: {text}"
+        );
+        assert!(
+            !text.contains("er=0"),
+            "a zero silent-EOS-retry fold stays suppressed: {text}"
+        );
+        assert!(
+            text.contains(" ofacts=0"),
+            "two retries do not set the aggregate overflow flag: {text}"
+        );
+    }
+
+    #[test]
+    fn logging_monitor_suppresses_silent_eos_retries_when_zero() {
+        use crate::enforcement::monitor::Monitor;
+        let mut m = Monitor::new();
+        let (mut store, mut file) = file_logstore();
+        assert!(store.monitor_summary(7, &mut m), "summary committed");
+        flush_all(&mut store);
+        let text = String::from_utf8(read_all(&mut file)).unwrap();
+        assert!(
+            !text.contains("er="),
+            "a zero silent-EOS-retry fold stays zero-suppressed: {text}"
+        );
+    }
+
+    #[test]
+    fn logging_monitor_silent_eos_retry_overflow_sets_ofacts_and_saturates() {
+        use crate::enforcement::monitor::Monitor;
+        let mut m = Monitor::new();
+        m.saturate_facts_silent_eos_retries_for_test();
+        m.note_fact_silent_eos_retry();
+        assert_eq!(
+            m.facts_silent_eos_retries(),
+            u32::MAX,
+            "the saturated counter never wraps"
+        );
+        assert!(
+            m.facts_silent_eos_retries_overflow(),
+            "the overflow flag latches on saturation"
+        );
+        let (mut store, mut file) = file_logstore();
+        assert!(store.monitor_summary(7, &mut m), "summary committed");
+        flush_all(&mut store);
+        let text = String::from_utf8(read_all(&mut file)).unwrap();
+        assert!(
+            text.contains(" er=4294967295"),
+            "the saturated silent-EOS-retry fold is emitted pinned at u32::MAX: {text}"
+        );
+        assert!(
+            text.contains(" ofacts=1"),
+            "the counter's overflow raises the aggregate overflow flag: {text}"
         );
     }
 }

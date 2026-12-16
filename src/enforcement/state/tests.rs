@@ -186,6 +186,19 @@ fn note_fact_probe_relocation_passes_through_to_the_monitor() {
 }
 
 #[test]
+fn note_fact_silent_eos_retry_passes_through_to_the_monitor() {
+    let t = block_connection_table();
+    let mut en = en(t);
+    en.note_fact_silent_eos_retry();
+    assert_eq!(en.counters().facts_silent_eos_retries(), 1);
+    assert_eq!(
+        en.counters().facts_total(),
+        1,
+        "the silent-EOS-retry fact folds into the aggregate fact total"
+    );
+}
+
+#[test]
 fn note_fact_expired_pin_cert_passes_through_to_the_monitor() {
     let t = block_connection_table();
     let mut en = en(t);

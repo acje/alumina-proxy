@@ -993,7 +993,7 @@ impl ServeStorage {
             &mut self.schedules,
             &mut observer,
         )?;
-        self.drain_common_six();
+        self.drain_common_monitor_facts();
         self.drain_incident_notes();
         let secs = self.cache_secs(Instant::now());
         if let Some(family) = family {
@@ -1064,15 +1064,17 @@ impl ServeStorage {
             .exchange_failed(secs, name, reason.as_str(), origin);
     }
 
-    /// The six ordered post-exchange monitor drains shared by the serving
+    /// The seven ordered post-exchange monitor drains shared by the serving
     /// advance and the startup window: resolver crossings, DNS anomalies, the
-    /// `DoT`-to-plain downgrade, probe relocations, expired pin certificates,
-    /// and incident transitions, in the protocol order.
-    fn drain_common_six(&mut self) {
+    /// `DoT`-to-plain downgrade, probe relocations, silent peer-EOS retries,
+    /// expired pin certificates, and incident transitions, in the protocol
+    /// order.
+    fn drain_common_monitor_facts(&mut self) {
         self.drain_resolver_transitions();
         self.drain_dns_anomalies();
         self.drain_downgrade_to_plain();
         self.drain_probe_relocations();
+        self.drain_silent_eos_retries();
         self.drain_expired_pin_certs();
         self.drain_incident_transitions();
     }
@@ -1121,6 +1123,16 @@ impl ServeStorage {
         let relocations = self.dns.take_probe_relocations();
         for _ in 0..relocations {
             self.enforcement.note_fact_probe_relocation();
+        }
+    }
+
+    /// Folds every actual silent peer-EOS retry admission the DNS transport
+    /// noted into the monitor `er` fact, one fact per retry. The transport
+    /// drains to zero, so a later drain never double-counts an earlier retry.
+    fn drain_silent_eos_retries(&mut self) {
+        let retries = self.dns.take_silent_eos_retries();
+        for _ in 0..retries {
+            self.enforcement.note_fact_silent_eos_retry();
         }
     }
 
@@ -1558,7 +1570,7 @@ impl ServeStorage {
             },
             &mut self.logs,
         )?;
-        self.drain_common_six();
+        self.drain_common_monitor_facts();
         self.settle_startup(now0, report, decision_seconds, false)
     }
 

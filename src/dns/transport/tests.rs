@@ -1553,6 +1553,11 @@ mod exchange {
             (90..=95).contains(&interval),
             "refresh from receipt + min(300, max(30,90)): {interval}"
         );
+        assert_eq!(
+            transport.take_silent_eos_retries(),
+            0,
+            "a normal multi-exchange resolve admits no silent retry"
+        );
     }
     #[test]
     fn ineligible_only_positive_does_not_count_as_resolved_name() {
@@ -1799,6 +1804,11 @@ mod exchange {
             "warm plain connection retained"
         );
         assert_eq!(responder.connections(), 1);
+        assert_eq!(
+            transport.take_silent_eos_retries(),
+            0,
+            "a normal warm exchange admits no silent retry"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(3);
         start_startup_exchange(&mut transport, fqdn, 1, deadline);
@@ -1826,6 +1836,11 @@ mod exchange {
         assert_eq!(
             transport.incident_opens, 0,
             "silent plain retry opens no incident"
+        );
+        assert_eq!(
+            transport.take_silent_eos_retries(),
+            1,
+            "one actual plain silent retry admission counts exactly once"
         );
         transport.cancel_for_shutdown();
         responder.finish().expect("bounded responder joins");
@@ -1888,6 +1903,11 @@ mod exchange {
         assert_eq!(transport.reply_octets, 0, "no reply octets");
         let once = ResolverDegradation::Healthy { consecutive: 1 };
         assert_eq!(transport.degradations[0], once, "one counted failure");
+        assert_eq!(
+            transport.take_silent_eos_retries(),
+            1,
+            "only the first actual retry counts; the second EOS is a counted failure"
+        );
         transport.cancel_for_shutdown();
         responder.finish().expect("bounded responder joins");
     }
@@ -1946,6 +1966,11 @@ mod exchange {
         assert_eq!(transport.reply_octets, 2, "partial reply octets preserved");
         let once = ResolverDegradation::Healthy { consecutive: 1 };
         assert_eq!(transport.degradations[0], once, "one counted failure");
+        assert_eq!(
+            transport.take_silent_eos_retries(),
+            0,
+            "a reply-byte-seen first EOS counts no silent retry"
+        );
         transport.cancel_for_shutdown();
         responder.finish().expect("bounded responder joins");
     }

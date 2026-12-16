@@ -404,6 +404,10 @@ impl EnforcementState {
         self.monitor.note_fact_probe_relocation();
     }
 
+    pub(crate) const fn note_fact_silent_eos_retry(&mut self) {
+        self.monitor.note_fact_silent_eos_retry();
+    }
+
     pub(crate) const fn note_fact_expired_pin_cert(&mut self) {
         self.monitor.note_fact_expired_pin_cert();
     }

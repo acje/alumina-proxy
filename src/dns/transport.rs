@@ -1245,6 +1245,12 @@ pub struct StartupDns {
     /// counts here, disjoint from the serving `dp=` downgrade surface; it is
     /// taken exactly once.
     probe_relocations: usize,
+    /// The count of actual silent peer-EOS retry admissions awaiting drain by
+    /// the owning `ServeStorage` into the monitor `er` fact fold. Each
+    /// `restart_after_stale` admission counts once; a counted failure,
+    /// fast-fail, probe, or second EOS counts none, and the count is taken
+    /// exactly once.
+    silent_eos_retries: usize,
     /// The count of pin-matching certificates whose Not-Before/Not-After
     /// window excluded the handshake instant, awaiting drain by the owning
     /// `ServeStorage` into the monitor `ep` fact fold (RT-007). The pin branch
@@ -1395,6 +1401,7 @@ impl StartupDns {
             dns_anomalies: [0; DnsAnomalyKind::COUNT],
             downgrade_to_plain: 0,
             probe_relocations: 0,
+            silent_eos_retries: 0,
             expired_pin_certs: 0,
             incident_opens: 0,
             incident_closes: 0,
@@ -1465,6 +1472,13 @@ impl StartupDns {
     /// pending count to zero for the next window or serving turn.
     pub(crate) fn take_probe_relocations(&mut self) -> usize {
         std::mem::take(&mut self.probe_relocations)
+    }
+
+    /// Drains the accumulated actual silent peer-EOS retry admissions for the
+    /// owning storage to fold into the monitor's `er` fact, resetting the
+    /// pending count to zero for the next window or serving turn.
+    pub(crate) fn take_silent_eos_retries(&mut self) -> usize {
+        std::mem::take(&mut self.silent_eos_retries)
     }
 
     /// Drains the accumulated pin-branch expired/not-yet-valid certificate
@@ -2662,6 +2676,7 @@ impl StartupDns {
         ex.step = ExchangeStep::Connecting;
         ex.reused = false;
         ex.stale_retried = true;
+        self.silent_eos_retries = self.silent_eos_retries.saturating_add(1);
         Ok(())
     }
 

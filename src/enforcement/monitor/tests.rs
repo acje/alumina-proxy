@@ -136,6 +136,49 @@ fn dns_anomalies_fold_into_facts_total_and_saturate() {
     assert!(m.facts_dns_anomaly_overflow());
 }
 
+#[test]
+fn silent_eos_retry_folds_into_facts_total_and_saturates() {
+    let mut m = Monitor::new();
+    assert_eq!(
+        m.facts_silent_eos_retries(),
+        0,
+        "no silent retry means no fold"
+    );
+    assert_eq!(
+        m.facts_total(),
+        0,
+        "zero steady state leaves the total empty"
+    );
+    m.note_fact_silent_eos_retry();
+    assert_eq!(m.facts_silent_eos_retries(), 1, "one admission counts once");
+    assert_eq!(
+        m.facts_total(),
+        1,
+        "the silent-EOS-retry fact folds into the aggregate"
+    );
+    assert!(
+        !m.facts_silent_eos_retries_overflow(),
+        "one retry does not overflow"
+    );
+    assert!(m.report_due(1), "the retry fact dirties the aggregate");
+    m.saturate_facts_silent_eos_retries_for_test();
+    m.note_fact_silent_eos_retry();
+    assert_eq!(
+        m.facts_silent_eos_retries(),
+        u32::MAX,
+        "a saturated counter pins at u32::MAX and never wraps"
+    );
+    assert!(
+        m.facts_silent_eos_retries_overflow(),
+        "saturation latches the overflow flag"
+    );
+    assert_eq!(
+        m.facts_total(),
+        u64::from(u32::MAX),
+        "the aggregate keeps the pinned saturated value"
+    );
+}
+
 /// Saturation is reachable only through the `cfg(test)` seam
 /// (`Monitor::saturate_all_for_test`): `u32::MAX` real JA4 seed/change
 /// detections are infeasible, so the production path is covered by the
