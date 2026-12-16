@@ -184,7 +184,7 @@ fn emit_kernel_facts() {
             facts.cap_amb,
             u8::from(facts.no_new_privs)
         ),
-        Err(err) => eprintln!("kernel-facts: unreadable: {}", err),
+        Err(err) => eprintln!("kernel-facts: unreadable: {err}"),
     }
 }
 
