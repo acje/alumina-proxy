@@ -301,13 +301,27 @@ remains in the exchange budget. If less remains, reuse the retained transport
 and count any ensuing failure normally. On retirement, attempt TLS
 `close_notify` if the handshake completed.
 
-If a reused startup or serving transport receives TCP FIN before any response
-octet, and at least one second remains, restart that exchange once on a fresh
-connection within the original deadline. Do not count the first FIN as a failed
-exchange or advance backoff or incident state. A TLS `close_notify` without
-TCP EOF is not grounds for that retry; it may end at the exchange timeout.
-Do not silently retry a reset, protocol error, timeout, failure after a
-response octet, second failure, or a post-window probe. Fresh DoT setup uses
+A peer EOS is an ordinary TCP EOF/FIN or an authenticated TLS
+`close_notify`. Retained `DoT` and retained plain TCP share one peer-EOS
+decision path and its single silent-retry budget; a retained plain TCP
+connection does not inherit the `DoT` eight-second idle retirement or the
+`DoT` allocation seam. After a peer EOS is observed on a retained startup or
+serving transport, the exchange reaches a verdict — one silent retry or one
+counted failure — on the owner's next turn, never by waiting for the original
+deadline. A complete validated reply already assembled when the peer EOS is
+observed publishes normally instead of taking a failure verdict.
+
+| Peer-EOS condition | Observable outcome |
+| --- | --- |
+| Retained transport, no response octet yet, first peer EOS of the exchange, at least one second of residual deadline, ordinary startup or serving exchange | Close the old transport and restart the same exchange once on a fresh connection within the original deadline. Do not count the EOS or advance backoff or incident state. |
+| Fresh transport | Close the transport and count exactly one ordinary receive failure immediately; no redial. |
+| Less than one second of residual deadline | Close the transport and count exactly one ordinary receive failure immediately; no redial. |
+| Second peer EOS of the same exchange | Close the transport and count exactly one ordinary receive failure immediately; no redial; the silent-retry budget is per exchange, spent by the first EOS and cleared for each new exchange, never per connection. |
+| Any response octet already observed before a complete validated reply | Close the transport and count exactly one ordinary receive failure immediately; no redial. |
+| Post-window sweep or corroboration probe | Close the transport and count exactly one failure immediately; no redial, and probe accounting is preserved with no ordinary incident or backoff advance. |
+
+A reset, TLS fatal alert, protocol error, or timeout remains a counted
+failure with no silent retry. Fresh DoT setup on a replacement connection uses
 the [authorized allocation seam](#zero-allocation-invariant-scope).
 
 ### Startup readiness and diagnostics
@@ -337,7 +351,7 @@ Run at most one sweep after the startup decision permits serving. It is not
 a readiness phase and does not delay listener opening. New sweep exchanges
 share the [round-robin scheduling and start-rate guard](#cache-lifetime-refresh-and-connection-attempts)
 with refresh. Two backup probes for ordinal 0, family A, cannot start in the
-same whole second. The permitted pre-response FIN restart of an ordinary DoT
+same whole second. The permitted pre-response peer-EOS restart of an ordinary
 exchange is not a new scheduled exchange; it retains its original deadline
 and is never available to a sweep probe. Skip a single-resolver set; defer
 while failback is in flight.
@@ -1160,20 +1174,24 @@ timer framework, endpoint, or post-boot first-party allocation seam is added.
   observation without pin rejection, and mixed-trust configuration rejection.
   Verify the third-failure relocation, five-resolver exchange budget, three
   consecutive primary successes, failed-probe reset, warm reuse, and the
-  exact idle, residual-budget and pre-response FIN retry conditions. Exercise
-  sweep selection and restore, and opposite probe/cache answers; neither a
-  sweep nor a corroboration may change name authorization state.
+  exact idle, residual-budget and peer-EOS decision-table conditions,
+  including retained plain TCP eligibility without `DoT` idle retirement.
+  Exercise sweep selection and restore, and opposite probe/cache answers;
+  neither a sweep nor a corroboration may change name authorization state.
 - **DoT qualification:** Use hermetic loopback fixtures, not a public resolver.
   Publish A and AAAA for both names in a two-name fixture on one accepted
   connection. Verify completed TLS before DNS send, then receive. In separate
   wrong-pin, SAN-mismatch and empty-root fixtures, count four failed exchanges
   with no publications or A/AAAA bindings. Test fatal `protocol_version` alert
   refusal on both trust paths; this alert is a stand-in, not a TLS 1.2 handshake.
-  Verify successful publication with a TLS 1.3-only loopback peer. For actual
-  pre-response TCP FIN with sufficient residual budget, verify one redial of
-  the same exchange under its original deadline, unchanged failure accounting
-  before publication, and successful publication. The FIN fixture does not
-  qualify `close_notify` while TCP remains open.
+  Verify successful publication with a TLS 1.3-only loopback peer. For both
+  pre-response TCP FIN and authenticated `close_notify` while TCP remains
+  open, with sufficient residual budget, verify one redial of the same
+  exchange under its original deadline, unchanged failure accounting before
+  publication, and successful publication. Verify prompt counted failure
+  before the deadline for a fresh transport, less than one second of residual
+  budget, a second EOS, an observed reply octet, and a probe, with probe
+  accounting preserved.
 - **DNS assurance:** Verify required per-entry tokens and strict-pin/recursive
   policy prerequisites, origin and AD distinctions, TTL and proof expiry
   boundaries, generation-before-assurance checks, and atomic refusals.

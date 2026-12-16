@@ -61,6 +61,8 @@ pub(crate) enum Step {
     Refused,
     Truncated,
     Close,
+    CloseWriteHold,
+    PrefixThenClose,
 }
 
 pub(crate) struct Responder {
@@ -86,6 +88,10 @@ impl BoundedResponder {
             .as_ref()
             .expect("a bounded responder reports its port until finish consumes it")
             .port()
+    }
+
+    fn connections(&self) -> usize {
+        self.responder.as_ref().map_or(0, Responder::connections)
     }
 
     pub(crate) fn finish(mut self) -> thread::Result<()> {
@@ -259,7 +265,9 @@ fn answer_sections(qname: &[u8], step: &Step) -> Option<AnswerSections> {
         | Step::Malformed(_)
         | Step::LengthPrefixOnly { .. }
         | Step::FragmentedPositive { .. }
-        | Step::Close => return None,
+        | Step::Close
+        | Step::CloseWriteHold
+        | Step::PrefixThenClose => return None,
     };
     Some(sections)
 }
@@ -404,6 +412,35 @@ fn run_scripted_step(
             true
         }
         Step::Close => false,
+        Step::CloseWriteHold => {
+            let _ = read_query(sock);
+            let _ = sock.shutdown(Shutdown::Write);
+            let started = Instant::now();
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut scratch = [0u8; 256];
+            while started.elapsed() < Duration::from_secs(5) {
+                match sock.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut
+                            || e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            false
+        }
+        Step::PrefixThenClose => {
+            let Some(_query) = read_query(sock) else {
+                return false;
+            };
+            if sock.write_all(&[0, 100]).is_err() {
+                return false;
+            }
+            let _ = sock.shutdown(Shutdown::Write);
+            false
+        }
         Step::Malformed(bytes) => send_malformed(sock, bytes),
         Step::LengthPrefixOnly { len } => probe_length_prefix(sock, *len, closed_after_prefix),
         Step::FragmentedPositive {
@@ -1720,6 +1757,197 @@ mod exchange {
         );
         transport.cancel_for_shutdown();
         drop(responder);
+    }
+    #[test]
+    fn retained_plain_peer_eos_retries_once_and_publishes_promptly() {
+        let cfg = config();
+        let responder = spawn_bounded_responder(vec![
+            vec![
+                Step::PositiveA {
+                    ttl: 120,
+                    octets: [1, 1, 1, 1],
+                },
+                Step::CloseWriteHold,
+            ],
+            vec![Step::PositiveA {
+                ttl: 120,
+                octets: [1, 1, 1, 2],
+            }],
+        ]);
+        let mut cache = Cache::new(2).unwrap();
+        let mut schedules = Schedules::new(2).unwrap();
+        let mut transport = StartupDns::new().unwrap();
+        transport.addr = ns(responder.port());
+        transport.now0 = 1_000_000;
+        let warm = cfg.allowlist().get(0).expect("warm name");
+        let fqdn = cfg.allowlist().get(1).expect("second name");
+        let warm_deadline = Instant::now() + Duration::from_secs(3);
+        start_startup_exchange(&mut transport, warm, 0, warm_deadline);
+        let first = run_exchange_to_terminal(
+            &mut transport,
+            warm,
+            &mut cache,
+            &mut schedules,
+            warm_deadline,
+        );
+        assert!(
+            matches!(first, TurnResult::Published(_)),
+            "warm plain exchange publishes, got {first:?}"
+        );
+        assert!(
+            matches!(transport.conn, Some(DnsConn::Plain { .. })),
+            "warm plain connection retained"
+        );
+        assert_eq!(responder.connections(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        start_startup_exchange(&mut transport, fqdn, 1, deadline);
+        let terminal =
+            run_exchange_to_terminal(&mut transport, fqdn, &mut cache, &mut schedules, deadline);
+        let settled = Instant::now();
+        assert!(
+            matches!(terminal, TurnResult::Published(_)),
+            "retained plain peer EOS before any reply octet must silently redial and publish, got {terminal:?}"
+        );
+        assert!(
+            settled < deadline,
+            "plain retry settles before the original deadline"
+        );
+        assert_eq!(responder.connections(), 2, "one silent plain redial");
+        assert_eq!(transport.token_gen, 2, "one redial token");
+        assert!(
+            matches!(transport.conn, Some(DnsConn::Plain { .. })),
+            "replacement plain connection retained without DoT setup"
+        );
+        assert!(
+            transport.last_failed[1][0].is_none(),
+            "silent retry records no failure origin"
+        );
+        assert_eq!(
+            transport.incident_opens, 0,
+            "silent plain retry opens no incident"
+        );
+        transport.cancel_for_shutdown();
+        responder.finish().expect("bounded responder joins");
+    }
+
+    #[test]
+    fn retained_plain_peer_eos_second_eos_is_counted_promptly() {
+        let cfg = config();
+        let responder = spawn_bounded_responder(vec![
+            vec![
+                Step::PositiveA {
+                    ttl: 120,
+                    octets: [1, 1, 1, 1],
+                },
+                Step::CloseWriteHold,
+            ],
+            vec![Step::CloseWriteHold],
+        ]);
+        let mut cache = Cache::new(2).unwrap();
+        let mut schedules = Schedules::new(2).unwrap();
+        let mut transport = StartupDns::new().unwrap();
+        transport.addr = ns(responder.port());
+        transport.now0 = 1_000_000;
+        let warm = cfg.allowlist().get(0).expect("warm name");
+        let fqdn = cfg.allowlist().get(1).expect("second name");
+        let warm_deadline = Instant::now() + Duration::from_secs(3);
+        start_startup_exchange(&mut transport, warm, 0, warm_deadline);
+        assert!(
+            matches!(
+                run_exchange_to_terminal(
+                    &mut transport,
+                    warm,
+                    &mut cache,
+                    &mut schedules,
+                    warm_deadline,
+                ),
+                TurnResult::Published(_)
+            ),
+            "warm plain exchange publishes"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        start_startup_exchange(&mut transport, fqdn, 1, deadline);
+        let terminal =
+            run_exchange_to_terminal(&mut transport, fqdn, &mut cache, &mut schedules, deadline);
+        let settled = Instant::now();
+        assert!(
+            matches!(terminal, TurnResult::Failed(FailureReason::Receive)),
+            "second plain peer EOS after one silent retry is a counted failure, got {terminal:?}"
+        );
+        assert!(
+            settled < deadline,
+            "second plain EOS settles before the original deadline"
+        );
+        assert_eq!(
+            responder.connections(),
+            2,
+            "one silent plain redial then no third dial"
+        );
+        assert_eq!(transport.token_gen, 2, "only one redial token");
+        assert_eq!(transport.reply_octets, 0, "no reply octets");
+        let once = ResolverDegradation::Healthy { consecutive: 1 };
+        assert_eq!(transport.degradations[0], once, "one counted failure");
+        transport.cancel_for_shutdown();
+        responder.finish().expect("bounded responder joins");
+    }
+
+    #[test]
+    fn retained_plain_peer_eos_after_partial_reply_fails_promptly() {
+        let cfg = config();
+        let responder = spawn_bounded_responder(vec![vec![
+            Step::PositiveA {
+                ttl: 120,
+                octets: [1, 1, 1, 1],
+            },
+            Step::PrefixThenClose,
+        ]]);
+        let mut cache = Cache::new(2).unwrap();
+        let mut schedules = Schedules::new(2).unwrap();
+        let mut transport = StartupDns::new().unwrap();
+        transport.addr = ns(responder.port());
+        transport.now0 = 1_000_000;
+        let warm = cfg.allowlist().get(0).expect("warm name");
+        let fqdn = cfg.allowlist().get(1).expect("second name");
+        let warm_deadline = Instant::now() + Duration::from_secs(3);
+        start_startup_exchange(&mut transport, warm, 0, warm_deadline);
+        assert!(
+            matches!(
+                run_exchange_to_terminal(
+                    &mut transport,
+                    warm,
+                    &mut cache,
+                    &mut schedules,
+                    warm_deadline,
+                ),
+                TurnResult::Published(_)
+            ),
+            "warm plain exchange publishes"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        start_startup_exchange(&mut transport, fqdn, 1, deadline);
+        let terminal =
+            run_exchange_to_terminal(&mut transport, fqdn, &mut cache, &mut schedules, deadline);
+        let settled = Instant::now();
+        assert!(
+            matches!(terminal, TurnResult::Failed(FailureReason::Receive)),
+            "plain peer EOS after a reply octet is a counted failure, got {terminal:?}"
+        );
+        assert!(
+            settled < deadline,
+            "counted failure lands before the original deadline"
+        );
+        assert_eq!(
+            responder.connections(),
+            1,
+            "reply octets prevent a plain redial"
+        );
+        assert_eq!(transport.token_gen, 1, "no redial token");
+        assert_eq!(transport.reply_octets, 2, "partial reply octets preserved");
+        let once = ResolverDegradation::Healthy { consecutive: 1 };
+        assert_eq!(transport.degradations[0], once, "one counted failure");
+        transport.cancel_for_shutdown();
+        responder.finish().expect("bounded responder joins");
     }
     #[test]
     fn stalled_responder_close_fails_exchange_and_reconnects() {

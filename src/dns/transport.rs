@@ -354,7 +354,7 @@ enum SendStep {
 /// The progress of one nonblocking response-read step.
 enum RecvStep {
     Waiting,
-    /// A reused `DoT` connection ended cleanly before any response octet: the
+    /// A retained connection ended cleanly before any response octet: the
     /// transport has been retired and the same exchange redialled, so the read
     /// restarts on a fresh connection inside the same deadline without
     /// counting anything.
@@ -2520,9 +2520,9 @@ impl StartupDns {
         self.step_recv_observed(ex, fqdn, cache, schedules, &mut |_, _, _, _, _| {})
     }
 
-    /// One nonblocking response-read step: at most one read, then a complete
-    /// validated message is published; an API/EOF/deadline failure settles the
-    /// counted failure and closes the connection exactly once.
+    /// One nonblocking response-read step: a bounded plaintext drain, then a
+    /// complete validated message is published; an API/EOF/deadline failure
+    /// settles the counted failure and closes the connection exactly once.
     fn step_recv_observed<F>(
         &mut self,
         ex: &mut ActiveExchange,
@@ -2580,13 +2580,10 @@ impl StartupDns {
         schedules: &mut Schedules,
     ) -> Result<FrameGate, StartupDnsError> {
         let want = self.msglen.map_or(2, |len| len + 2);
+        let mut stream_end = None;
         if self.filled < want {
             match self.try_recv() {
-                RecvTry::Failure { clean_eof } => {
-                    return self
-                        .fail_recv(ex, schedules, FailureReason::Receive, clean_eof)
-                        .map(FrameGate::Stopped);
-                }
+                RecvTry::Failure { clean_eof } => stream_end = Some(clean_eof),
                 RecvTry::Wait | RecvTry::Progress => {}
             }
         }
@@ -2599,15 +2596,20 @@ impl StartupDns {
             }
             self.msglen = Some(len);
         }
-        let Some(len) = self.msglen.filter(|len| self.filled >= len + 2) else {
-            if Instant::now() >= ex.deadline {
-                return self
-                    .fail_recv(ex, schedules, FailureReason::Timeout, false)
-                    .map(FrameGate::Stopped);
-            }
-            return Ok(FrameGate::Stopped(RecvStep::Waiting));
-        };
-        Ok(FrameGate::Ready(len))
+        if let Some(len) = self.msglen.filter(|len| self.filled >= len + 2) {
+            return Ok(FrameGate::Ready(len));
+        }
+        if let Some(clean_eof) = stream_end {
+            return self
+                .fail_recv(ex, schedules, FailureReason::Receive, clean_eof)
+                .map(FrameGate::Stopped);
+        }
+        if Instant::now() >= ex.deadline {
+            return self
+                .fail_recv(ex, schedules, FailureReason::Timeout, false)
+                .map(FrameGate::Stopped);
+        }
+        Ok(FrameGate::Stopped(RecvStep::Waiting))
     }
 
     fn fail_recv(
@@ -2626,11 +2628,12 @@ impl StartupDns {
         Ok(RecvStep::Failed(reason))
     }
 
-    /// Whether a clean end-of-stream on a retained `DoT` connection is the
+    /// Whether a clean end-of-stream on a retained transport is the
     /// stale-retirement case rather than a counted failure. `clean_eof` is
-    /// `true` only from a plain `Ok(0)` read and from `TlsRead::Eof`; every
-    /// other failure site (parse error, post-parse deadline, oversized length,
-    /// drain fault, absent connection, `TlsRead::Fault`) passes `false`, so the
+    /// `true` only from a plain `Ok(0)` read, `TlsRead::Eof`, or a rustls
+    /// reader `Ok(0)` after an authenticated `close_notify`; every other
+    /// failure site (parse error, post-parse deadline, oversized length, drain
+    /// fault, absent connection, `TlsRead::Fault`) passes `false`, so the
     /// clean-EOF door is the only retirement door. Reads only the detached
     /// exchange's facts and the per-exchange reply octet count, none of which
     /// any close mutates.
@@ -2830,41 +2833,44 @@ impl StartupDns {
             return RecvTry::Failure { clean_eof: false };
         };
         let filled_before = self.filled;
-        match stream.read(&mut self.recv_buf[self.filled..]) {
-            Ok(0) => RecvTry::Failure { clean_eof: true },
-            Ok(n) => {
-                self.filled += n;
-                self.reply_octets += n;
+        let mut reads = 0u32;
+        while reads < RECV_READ_TRIES && self.filled < self.recv_buf.len() {
+            reads += 1;
+            match stream.read(&mut self.recv_buf[self.filled..]) {
+                Ok(0) => return RecvTry::Failure { clean_eof: true },
+                Ok(n) => {
+                    self.filled += n;
+                    self.reply_octets += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return RecvTry::Failure { clean_eof: false },
+            }
+        }
+        if self.filled > filled_before {
+            RecvTry::Progress
+        } else {
+            RecvTry::Wait
+        }
+    }
+
+    fn recv_tls(&mut self) -> RecvTry {
+        let filled_before = self.filled;
+        let drained = match self.read_tls_frame() {
+            TlsRead::Data => self.drain_tls_plaintext(),
+            TlsRead::Eof => return RecvTry::Failure { clean_eof: true },
+            TlsRead::Fault => return RecvTry::Failure { clean_eof: false },
+        };
+        match drained {
+            TlsPlain::Fault => RecvTry::Failure { clean_eof: false },
+            TlsPlain::Eof => RecvTry::Failure { clean_eof: true },
+            TlsPlain::Open => {
                 if self.filled > filled_before {
                     RecvTry::Progress
                 } else {
                     RecvTry::Wait
                 }
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::Interrupted =>
-            {
-                RecvTry::Wait
-            }
-            Err(_) => RecvTry::Failure { clean_eof: false },
-        }
-    }
-
-    fn recv_tls(&mut self) -> RecvTry {
-        let filled_before = self.filled;
-        match self.read_tls_frame() {
-            TlsRead::Data => {}
-            TlsRead::Eof => return RecvTry::Failure { clean_eof: true },
-            TlsRead::Fault => return RecvTry::Failure { clean_eof: false },
-        }
-        if !self.drain_tls_plaintext() {
-            return RecvTry::Failure { clean_eof: false };
-        }
-        if self.filled > filled_before {
-            RecvTry::Progress
-        } else {
-            RecvTry::Wait
         }
     }
 
@@ -2891,24 +2897,25 @@ impl StartupDns {
         }
     }
 
-    fn drain_tls_plaintext(&mut self) -> bool {
+    fn drain_tls_plaintext(&mut self) -> TlsPlain {
         let Some(DnsConn::Tls(conn)) = &mut self.conn else {
-            return false;
+            return TlsPlain::Fault;
         };
-        for _ in 0..TLS_SEND_TRIES {
+        let mut reads = 0u32;
+        while reads < RECV_READ_TRIES && self.filled < self.recv_buf.len() {
+            reads += 1;
             match conn.tls.reader().read(&mut self.recv_buf[self.filled..]) {
-                Ok(0) => break,
+                Ok(0) => return TlsPlain::Eof,
                 Ok(n) => {
                     self.filled += n;
                     self.reply_octets += n;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return TlsPlain::Open,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return TlsPlain::Fault,
             }
-            break;
         }
-        true
+        TlsPlain::Open
     }
 
     /// Single-pass test-support resolution: visits each admitted name and
@@ -3252,7 +3259,7 @@ impl StartupDns {
         let query_floor = self.now_u64();
         self.maybe_begin_failback()?;
         self.retire_stale_idle_connection(deadline)?;
-        let reused = matches!(self.conn, Some(DnsConn::Tls(_)));
+        let reused = self.conn.is_some();
         let connect_err = if self.conn.is_none() {
             self.begin_connect(self.addr)?
         } else {
@@ -4237,9 +4244,11 @@ enum TlsSendProbe {
 
 /// The progress of one nonblocking receive probe across the plain/TLS split:
 /// `Wait` when no bytes were absorbed this turn, `Progress` when the fixed
-/// receive buffer grew, `Failure` on EOF or a transport/decryption error. The
-/// failure carries whether the peer ended the stream cleanly, so a stale
-/// retained connection is distinguishable from a genuine protocol fault.
+/// receive buffer grew, `Failure` on EOF or a transport/decryption error.
+/// `Failure` may follow bytes absorbed earlier in the same drain; the frame
+/// gate completes a validated buffered reply before settling the failure, and
+/// carries whether the peer ended the stream cleanly so a retained connection
+/// is distinguishable from a genuine protocol fault.
 enum RecvTry {
     Wait,
     Progress,
@@ -4250,6 +4259,16 @@ enum RecvTry {
 /// `Interrupted` are `Data`: nothing was absorbed and nothing is wrong.
 enum TlsRead {
     Data,
+    Eof,
+    Fault,
+}
+
+/// The outcome of a bounded decrypted-plaintext drain: `Open` while the TLS
+/// session can still carry data, `Eof` once an authenticated `close_notify`
+/// has ended it and all buffered plaintext is absorbed, and `Fault` on an
+/// unexpected EOF or reader error.
+enum TlsPlain {
+    Open,
     Eof,
     Fault,
 }
@@ -4285,6 +4304,11 @@ enum PublicationSettled {
 /// within the same turn up to its advance bound, bounding socket attempts per
 /// owner turn at that bound times this constant.
 const TLS_SEND_TRIES: u32 = 16;
+
+/// Fixed bound on receive-side socket reads in one cooperative turn: a peer
+/// that ended the stream is surfaced as a verdict on that turn instead of
+/// arming an edge a held-open socket will never deliver.
+const RECV_READ_TRIES: u32 = 16;
 
 /// The outcome of one nonblocking flush of rustls outbound ciphertext to the
 /// socket: [`Self::Flushed`] when the write buffer is empty, [`Self::Pending`]

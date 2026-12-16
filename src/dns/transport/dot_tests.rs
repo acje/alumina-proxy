@@ -836,6 +836,9 @@ enum PeerScript {
     /// Send a `close_notify` and hold the socket open: the TLS session is over
     /// but the TCP stream never ends.
     HalfClose,
+    /// Write only the length prefix of a positive reply, then send a
+    /// `close_notify` and hold the TCP stream open.
+    PrefixThenHalfClose,
     /// Write non-TLS octets instead of a record.
     Garbage,
     /// Never answer and hold the socket open.
@@ -953,6 +956,20 @@ fn serve_scripted_step(
         }
         PeerScript::CloseTcp => end_tcp_stream(sock),
         PeerScript::HalfClose => {
+            tls.send_close_notify();
+            let _ = flush_tls(tls, sock);
+            hold_open(sock);
+            false
+        }
+        PeerScript::PrefixThenHalfClose => {
+            let reply = echo_positive(query);
+            let prefix = u16::try_from(reply.len()).expect("reply fits u16");
+            if tls.writer().write_all(&prefix.to_be_bytes()).is_err()
+                || tls.writer().flush().is_err()
+                || flush_tls(tls, sock).is_err()
+            {
+                return false;
+            }
             tls.send_close_notify();
             let _ = flush_tls(tls, sock);
             hold_open(sock);
@@ -2562,6 +2579,269 @@ fn half_closed_reused_connection_times_out() {
     );
     dot.transport.cancel_for_shutdown();
     drop(responder);
+}
+
+#[test]
+fn retained_dot_peer_eos_retries_once_and_publishes_promptly() {
+    use PeerScript::{HalfClose, Positive};
+    let peer = spawn_scripted_responder(
+        GOOD_CERT,
+        GOOD_KEY,
+        vec![vec![Positive, HalfClose], vec![Positive]],
+    );
+    let cfg = dot_config(&pinned_resolver());
+    let mut dot = DotExchange::new(&cfg, peer.port());
+    let warm_name = cfg.allowlist().get(0).expect("warm name");
+    let warm_deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(warm_name, 0, warm_deadline);
+    assert!(
+        matches!(
+            dot.drive(warm_name, warm_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "warm DoT exchange publishes"
+    );
+    assert_eq!(peer.accepts(), 1);
+
+    let fqdn = cfg.allowlist().get(1).expect("second name");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(fqdn, 1, deadline);
+    let terminal = dot.drive(fqdn, deadline).expect("exchange settles");
+    let settled = Instant::now();
+    assert!(
+        matches!(terminal, TurnResult::Published(_)),
+        "held-open close_notify before any reply octet must silently redial and publish, got {terminal:?}"
+    );
+    assert_eq!(peer.accepts(), 2, "one silent redial");
+    assert!(settled < deadline, "settled before the original deadline");
+    assert_eq!(dot.transport.token_gen, 2, "one redial token");
+    assert_eq!(
+        dot.transport.incident_opens, 0,
+        "silent retry opens no incident"
+    );
+    assert!(
+        dot.transport.last_failed[1][0].is_none(),
+        "no failure origin recorded"
+    );
+    dot.transport.cancel_for_shutdown();
+    drop(peer);
+}
+
+#[test]
+fn retained_dot_peer_eos_under_residual_budget_fails_promptly() {
+    use PeerScript::{HalfClose, Positive};
+    let peer = spawn_scripted_responder(GOOD_CERT, GOOD_KEY, vec![vec![Positive, HalfClose]]);
+    let cfg = dot_config(&pinned_resolver());
+    let mut dot = DotExchange::new(&cfg, peer.port());
+    let warm_name = cfg.allowlist().get(0).expect("warm name");
+    let warm_deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(warm_name, 0, warm_deadline);
+    assert!(
+        matches!(
+            dot.drive(warm_name, warm_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "warm DoT exchange publishes"
+    );
+    let fqdn = cfg.allowlist().get(1).expect("second name");
+    let deadline = Instant::now() + Duration::from_millis(900);
+    dot.start_family_a(fqdn, 1, deadline);
+    let terminal = dot.drive(fqdn, deadline).expect("exchange settles");
+    let settled = Instant::now();
+    assert!(
+        matches!(terminal, TurnResult::Failed(FailureReason::Receive)),
+        "held-open close_notify with less than one second residual is a counted receive failure, got {terminal:?}"
+    );
+    assert!(
+        settled < deadline,
+        "counted failure lands before the original deadline"
+    );
+    assert_eq!(peer.accepts(), 1, "no silent redial under residual budget");
+    assert_eq!(dot.transport.token_gen, 1, "no redial token");
+    assert_eq!(dot.transport.reply_octets, 0, "no reply octets");
+    let once = ResolverDegradation::Healthy { consecutive: 1 };
+    assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    dot.transport.cancel_for_shutdown();
+    drop(peer);
+}
+
+#[test]
+fn fresh_dot_peer_eos_fails_promptly() {
+    use PeerScript::HalfClose;
+    let peer = spawn_scripted_responder(GOOD_CERT, GOOD_KEY, vec![vec![HalfClose]]);
+    let cfg = dot_config(&pinned_resolver());
+    let mut dot = DotExchange::new(&cfg, peer.port());
+    let fqdn = cfg.allowlist().get(0).expect("name");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(fqdn, 0, deadline);
+    let terminal = dot.drive(fqdn, deadline).expect("exchange settles");
+    let settled = Instant::now();
+    assert!(
+        matches!(terminal, TurnResult::Failed(FailureReason::Receive)),
+        "held-open close_notify on a fresh transport is a counted receive failure, got {terminal:?}"
+    );
+    assert!(
+        settled < deadline,
+        "counted failure lands before the original deadline"
+    );
+    assert_eq!(peer.accepts(), 1, "fresh transport dials nothing further");
+    assert_eq!(dot.transport.token_gen, 1, "no redial token");
+    assert_eq!(dot.transport.reply_octets, 0, "no reply octets");
+    let once = ResolverDegradation::Healthy { consecutive: 1 };
+    assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    dot.transport.cancel_for_shutdown();
+    drop(peer);
+}
+
+#[test]
+fn dot_peer_eos_second_eos_after_retry_is_counted_promptly() {
+    use PeerScript::{HalfClose, Positive};
+    let peer = spawn_scripted_responder(
+        GOOD_CERT,
+        GOOD_KEY,
+        vec![vec![Positive, HalfClose], vec![HalfClose]],
+    );
+    let cfg = dot_config(&pinned_resolver());
+    let mut dot = DotExchange::new(&cfg, peer.port());
+    let warm_name = cfg.allowlist().get(0).expect("warm name");
+    let warm_deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(warm_name, 0, warm_deadline);
+    assert!(
+        matches!(
+            dot.drive(warm_name, warm_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "warm DoT exchange publishes"
+    );
+    let fqdn = cfg.allowlist().get(1).expect("second name");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(fqdn, 1, deadline);
+    let terminal = dot.drive(fqdn, deadline).expect("exchange settles");
+    let settled = Instant::now();
+    assert!(
+        matches!(terminal, TurnResult::Failed(FailureReason::Receive)),
+        "second held-open close_notify after one silent retry is a counted failure, got {terminal:?}"
+    );
+    assert!(
+        settled < deadline,
+        "second EOS settles before the original deadline"
+    );
+    assert_eq!(peer.accepts(), 2, "one silent redial then no third dial");
+    assert_eq!(dot.transport.token_gen, 2, "only one redial token");
+    let once = ResolverDegradation::Healthy { consecutive: 1 };
+    assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    dot.transport.cancel_for_shutdown();
+    drop(peer);
+}
+
+#[test]
+fn dot_peer_eos_after_partial_reply_fails_promptly() {
+    use PeerScript::{Positive, PrefixThenHalfClose};
+    let peer = spawn_scripted_responder(
+        GOOD_CERT,
+        GOOD_KEY,
+        vec![vec![Positive, PrefixThenHalfClose]],
+    );
+    let cfg = dot_config(&pinned_resolver());
+    let mut dot = DotExchange::new(&cfg, peer.port());
+    let warm_name = cfg.allowlist().get(0).expect("warm name");
+    let warm_deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(warm_name, 0, warm_deadline);
+    assert!(
+        matches!(
+            dot.drive(warm_name, warm_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "warm DoT exchange publishes"
+    );
+    let fqdn = cfg.allowlist().get(1).expect("second name");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(fqdn, 1, deadline);
+    let terminal = dot.drive(fqdn, deadline).expect("exchange settles");
+    let settled = Instant::now();
+    assert!(
+        matches!(terminal, TurnResult::Failed(FailureReason::Receive)),
+        "held-open close_notify after a reply octet is a counted failure, got {terminal:?}"
+    );
+    assert!(
+        settled < deadline,
+        "counted failure lands before the original deadline"
+    );
+    assert_eq!(peer.accepts(), 1, "reply octets prevent a silent redial");
+    assert_eq!(dot.transport.token_gen, 1, "no redial token");
+    assert_eq!(
+        dot.transport.reply_octets, 2,
+        "partial reply octets preserved"
+    );
+    let once = ResolverDegradation::Healthy { consecutive: 1 };
+    assert_eq!(dot.transport.degradations[0], once, "one counted failure");
+    dot.transport.cancel_for_shutdown();
+    drop(peer);
+}
+
+#[test]
+fn probe_peer_eos_held_alert_fails_promptly_preserving_accounting() {
+    use PeerScript::{HalfClose, Positive};
+    let peer = spawn_scripted_responder(GOOD_CERT, GOOD_KEY, vec![vec![Positive, HalfClose]]);
+    let cfg = dot_config(&pinned_resolver());
+    let mut dot = DotExchange::new(&cfg, peer.port());
+    let warm_name = cfg.allowlist().get(0).expect("warm name");
+    let warm_deadline = Instant::now() + Duration::from_secs(3);
+    dot.start_family_a(warm_name, 0, warm_deadline);
+    assert!(
+        matches!(
+            dot.drive(warm_name, warm_deadline),
+            Some(TurnResult::Published(_))
+        ),
+        "warm DoT exchange publishes"
+    );
+    let fqdn = cfg.allowlist().get(1).expect("probe name");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let before = dot.schedules;
+    let origins = dot.transport.last_failed;
+    let notes = dot.transport.pending_incident_notes;
+    dot.transport
+        .start_exchange(
+            fqdn,
+            Family::A,
+            1,
+            deadline,
+            Generation::INITIAL,
+            ExchangeClass::Probe,
+        )
+        .expect("probe starts");
+    let terminal = dot.drive(fqdn, deadline).expect("probe settles");
+    let settled = Instant::now();
+    assert!(
+        matches!(terminal, TurnResult::Failed(FailureReason::Receive)),
+        "held-open close_notify on a probe is a counted failure, got {terminal:?}"
+    );
+    assert!(
+        settled < deadline,
+        "probe failure lands before the original deadline"
+    );
+    assert_eq!(peer.accepts(), 1, "probe never silently redials");
+    assert_eq!(dot.transport.token_gen, 1, "no probe redial token");
+    assert_eq!(dot.transport.reply_octets, 0, "no reply octets");
+    assert_eq!(
+        dot.schedules, before,
+        "probe leaves ordinary schedules unchanged"
+    );
+    assert_eq!(
+        dot.transport.last_failed, origins,
+        "probe failure origin unchanged"
+    );
+    assert_eq!(
+        dot.transport.pending_incident_notes, notes,
+        "probe incident notes unchanged"
+    );
+    let once = ResolverDegradation::Healthy { consecutive: 1 };
+    assert_eq!(
+        dot.transport.degradations[0], once,
+        "probe failure counted once"
+    );
+    dot.transport.cancel_for_shutdown();
+    drop(peer);
 }
 
 /// Calibrated upper bound on allocation events during one warm `DoT` exchange:
