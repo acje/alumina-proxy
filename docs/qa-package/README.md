@@ -28,7 +28,7 @@ command, scope and digest — not interchangeable, no artificial shared identity
 | --- | --- | --- |
 | Exercised smoke artifact (fixture-facts) | `target/fixture-facts/release/alumina` | built by `fixtures boot` in-run; executed under privilege profiles; sha + non-setid + `security.capability` absence checked by the fixture; `validate.sh` probes static ELF and the fresh marker |
 | Production release (MID) | `target/release/alumina` | built by Linux `mid union` or copied out by `host-mid union`; static-ELF + whitespace + witness checks; **not executed** by the validator |
-| Production release (e2e musl) | `target/aarch64-unknown-linux-musl/release/alumina` | production release target for the native `e2e relay` / `e2e shutdown` host selectors; **not executed by the validator** |
+| Production release (e2e musl) | `target/x86_64-unknown-linux-musl/release/alumina` | production release target for the native `e2e relay` / `e2e shutdown` host selectors; **not executed by the validator** |
 
 `validate.sh` records per-run: source `HEAD`, working-tree status-list identity
 (changed-path list, not content), and sha256 + static-ELF of the exercised
