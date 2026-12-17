@@ -1754,3 +1754,407 @@ fn boot_real_parsed_strong_and_legacy_refuse_weak_on_strong() {
         "absent-selector ordinal must still admit (positive control)"
     );
 }
+
+fn storage_with_probe_sweep(resolver_count: usize) -> (ServeStorage, u64) {
+    let mut storage = booted(1, 0);
+    let mut entries =
+        [crate::dns::resolver::select("127.0.0.1").expect("loopback resolver"); MAX_RESOLVERS];
+    for entry in entries.iter_mut().take(resolver_count) {
+        *entry = crate::dns::resolver::select("127.0.0.1").expect("loopback resolver");
+    }
+    let set = crate::dns::resolver::ResolverSet::from_slice(&entries[..resolver_count])
+        .expect("test resolver set");
+    let now0 = 1000;
+    let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+    storage
+        .dns_mut()
+        .begin_window(peer, set, now0, Duration::from_secs(30))
+        .expect("begin test window");
+    let origin = storage.dns().window_start();
+    storage.mount_clock(origin, now0);
+    (storage, now0)
+}
+
+#[test]
+fn refresh_selection_excludes_a_same_whole_second_sweep_start() {
+    with_boot_stack(|| {
+        let (mut storage, now0) = storage_with_probe_sweep(2);
+        let secs = storage.dns().now_u64();
+        assert_eq!(secs, now0);
+        storage
+            .schedules_mut()
+            .overwrite_due_at(0, Family::A, secs)
+            .expect("due the A slot now");
+        let token = storage
+            .schedules_mut()
+            .select_due(secs)
+            .expect("selection succeeds")
+            .expect("a due refresh token");
+        assert_eq!((token.name(), token.family()), (0, Family::A));
+        storage
+            .schedules_mut()
+            .release_selection(0, Family::A)
+            .expect("same-second refresh completion");
+        let before = *storage.schedules();
+        storage
+            .prepare_serving_dns_turn()
+            .expect("serving turn succeeds");
+        assert!(
+            !storage.dns().has_active_exchange(),
+            "a sweep probe must not start in the same whole second a refresh for (0,A) was selected"
+        );
+        assert_eq!(
+            *storage.schedules(),
+            before,
+            "the deferred sweep admission must leave the schedule untouched"
+        );
+    });
+}
+
+#[test]
+fn sweep_start_excludes_a_same_whole_second_refresh_selection() {
+    with_boot_stack(|| {
+        let (mut storage, now0) = storage_with_probe_sweep(2);
+        let secs = storage.dns().now_u64();
+        assert_eq!(secs, now0);
+        storage
+            .schedules_mut()
+            .overwrite_due_at(0, Family::A, secs)
+            .expect("due the A slot now");
+        storage
+            .prepare_serving_dns_turn()
+            .expect("serving turn succeeds");
+        assert!(
+            storage.dns().has_active_exchange(),
+            "the first sweep probe starts when no refresh owns the guard"
+        );
+        assert_eq!(
+            storage.schedules_mut().select_due(secs),
+            Ok(None),
+            "refresh selection for (0,A) must be excluded in the same whole second as a sweep start"
+        );
+        assert!(
+            storage
+                .schedules_mut()
+                .select_due(secs + 1)
+                .unwrap()
+                .is_some(),
+            "refresh selection resumes at the next whole second"
+        );
+    });
+}
+
+#[test]
+fn backup_probe_waits_for_the_next_whole_second_and_only_one_exchange_runs() {
+    with_boot_stack(|| {
+        let (mut storage, now0) = storage_with_probe_sweep(3);
+        storage.dns_mut().maybe_begin_sweep();
+        assert!(storage.dns().sweep_active());
+        let secs = storage.dns().now_u64();
+        assert_eq!(secs, now0);
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Started)
+        );
+        assert!(storage.dns().has_active_exchange());
+        assert_eq!(storage.dns_mut().take_probe_relocations(), 1);
+        storage
+            .dns_mut()
+            .conclude_active_for_test()
+            .expect("first probe completes");
+        assert!(!storage.dns().has_active_exchange());
+        let target_after_first = storage.dns().sweep_next_target();
+        assert!(
+            matches!(
+                target_after_first,
+                crate::dns::transport::SweepNext::Ready(_)
+            ),
+            "a second backup probe remains"
+        );
+        let schedules_before = *storage.schedules();
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Deferred { until: now0 + 1 }),
+            "the second backup probe cannot start in the same whole second"
+        );
+        assert!(
+            !storage.dns().has_active_exchange(),
+            "deferred admission starts no exchange"
+        );
+        assert_eq!(
+            storage.dns().sweep_next_target(),
+            target_after_first,
+            "remaining and current probe state are untouched"
+        );
+        assert_eq!(
+            *storage.schedules(),
+            schedules_before,
+            "deferred admission touches no schedule state"
+        );
+        assert_eq!(
+            storage.dns_mut().take_probe_relocations(),
+            0,
+            "deferred admission relocates nothing"
+        );
+        assert!(
+            storage
+                .dns_mut()
+                .rewind_clock_for_test(Duration::from_secs(1)),
+            "test clock advance is representable"
+        );
+        let origin = storage.dns().window_start();
+        storage.mount_clock(origin, now0);
+        assert_eq!(storage.dns().now_u64(), now0 + 1);
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Started),
+            "the second backup probe starts at the next whole second"
+        );
+        assert!(storage.dns().has_active_exchange());
+        assert_eq!(storage.dns_mut().take_probe_relocations(), 1);
+    });
+}
+
+#[test]
+fn deferred_sweep_admission_mutates_no_schedule_or_probe_state() {
+    with_boot_stack(|| {
+        let (mut storage, now0) = storage_with_probe_sweep(2);
+        storage.dns_mut().maybe_begin_sweep();
+        let secs = storage.dns().now_u64();
+        assert_eq!(secs, now0);
+        storage
+            .schedules_mut()
+            .overwrite_due_at(0, Family::A, secs)
+            .expect("due the A slot now");
+        storage
+            .schedules_mut()
+            .overwrite_due_at(0, Family::Aaaa, secs)
+            .expect("due the AAAA slot now");
+        let token = storage
+            .schedules_mut()
+            .select_due(secs)
+            .expect("selection succeeds")
+            .expect("a due token");
+        assert_eq!((token.name(), token.family()), (0, Family::A));
+        storage
+            .schedules_mut()
+            .release_selection(0, Family::A)
+            .expect("same-second completion keeps the guard");
+        storage
+            .schedules_mut()
+            .note_exchange_failure(0, Family::Aaaa, secs, FailureReason::Timeout)
+            .expect("seed backoff, due, and an incident on the sibling family");
+        let target_before = storage.dns().sweep_next_target();
+        assert!(
+            matches!(target_before, crate::dns::transport::SweepNext::Ready(_)),
+            "a probe target remains ready"
+        );
+        let schedules_before = *storage.schedules();
+        let _ = storage.dns_mut().take_probe_relocations();
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Deferred { until: secs + 1 })
+        );
+        assert_eq!(
+            *storage.schedules(),
+            schedules_before,
+            "due, pending, backoff, rotation, streaks, incidents, and next_due stay untouched"
+        );
+        assert_eq!(
+            storage.dns().sweep_next_target(),
+            target_before,
+            "remaining and current probe state stay untouched"
+        );
+        assert_eq!(storage.dns_mut().take_probe_relocations(), 0);
+        assert!(!storage.dns().has_active_exchange());
+    });
+}
+
+#[test]
+fn completed_sweep_ignores_blocked_guard_and_emits_one_verdict() {
+    with_boot_stack(|| {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut storage, now0) = storage_with_probe_sweep(2);
+        let (mut reader, writer) = UnixStream::pair().expect("log socketpair");
+        writer.set_nonblocking(true).expect("nonblocking writer");
+        reader.set_nonblocking(true).expect("nonblocking reader");
+        *storage.logs_mut() = crate::log::LogStore::with_fd(&writer).expect("log sink");
+        storage.dns_mut().maybe_begin_sweep();
+        let secs = storage.dns().now_u64();
+        assert_eq!(secs, now0);
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Started)
+        );
+        storage
+            .dns_mut()
+            .conclude_active_for_test()
+            .expect("sole probe completes");
+        assert!(storage.dns().sweep_active());
+        assert_eq!(
+            storage.dns().sweep_next_target(),
+            crate::dns::transport::SweepNext::Completed
+        );
+        let schedules_before = *storage.schedules();
+        assert_eq!(
+            storage.schedules().earliest_start_at(0, Family::A, secs),
+            Ok(secs + 1),
+            "the start guard is blocked in this whole second"
+        );
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Completed)
+        );
+        assert!(!storage.dns().sweep_active(), "completion clears the sweep");
+        assert_eq!(
+            *storage.schedules(),
+            schedules_before,
+            "completion consumes no start allowance and mutates no schedule state"
+        );
+        assert_eq!(
+            storage.schedules().earliest_start_at(0, Family::A, secs),
+            Ok(secs + 1),
+            "the blocked guard boundary is unchanged by completion"
+        );
+        let mut buf = [0u8; 4096];
+        let n = reader.read(&mut buf).expect("verdict record was emitted");
+        let text = std::str::from_utf8(&buf[..n]).expect("utf8 record");
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("kind=resolver_probe "))
+            .collect();
+        assert_eq!(lines.len(), 1, "exactly one verdict record: {text}");
+        assert!(
+            lines[0].contains("verdict1=ok"),
+            "the completed probe verdict is recorded: {text}"
+        );
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Inactive)
+        );
+        assert!(
+            matches!(reader.read(&mut buf), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "completion emits no second verdict record"
+        );
+    });
+}
+
+#[test]
+fn sweep_wake_folds_exact_start_guard_boundary_and_admits_at_boundary() {
+    with_boot_stack(|| {
+        let (mut storage, now0) = storage_with_probe_sweep(3);
+        storage.dns_mut().maybe_begin_sweep();
+        let secs = storage.dns().now_u64();
+        assert_eq!(secs, now0);
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Started)
+        );
+        storage
+            .dns_mut()
+            .conclude_active_for_test()
+            .expect("first probe completes in second t");
+        assert_eq!(storage.dns().now_u64(), now0);
+        assert!(
+            matches!(
+                storage.dns().sweep_next_target(),
+                crate::dns::transport::SweepNext::Ready(_)
+            ),
+            "a second probe remains while the sweep is active and idle"
+        );
+        let origin = storage.dns().window_start();
+        let before = *storage.schedules();
+        let mid = origin + Duration::from_millis(400);
+        assert_eq!(
+            storage.refresh_wake(mid, false),
+            Some(origin + Duration::from_secs(1)),
+            "the pure wake folds the exact mapped next allowed whole second, not a 100 ms floor"
+        );
+        assert_ne!(
+            storage.refresh_wake(mid, false),
+            Some(mid + Duration::from_millis(100)),
+            "no anti-spin floor replaces the deterministic guard boundary"
+        );
+        let boundary = origin + Duration::from_secs(1);
+        assert_eq!(
+            storage.refresh_wake(boundary, false),
+            Some(boundary),
+            "at the boundary the owner wakes exactly once, at that instant"
+        );
+        assert_eq!(
+            *storage.schedules(),
+            before,
+            "the wake projection mutates no schedule state"
+        );
+        assert!(
+            storage
+                .dns_mut()
+                .rewind_clock_for_test(Duration::from_secs(1)),
+            "test clock advance is representable"
+        );
+        let rewound_origin = storage.dns().window_start();
+        storage.mount_clock(rewound_origin, now0);
+        let now = Instant::now();
+        assert_eq!(storage.cache_secs(now), now0 + 1);
+        assert_eq!(storage.dns().now_u64(), now0 + 1);
+        assert_eq!(
+            storage.refresh_wake(now, false),
+            Some(now),
+            "the boundary folds an immediate wake that admits the pending probe"
+        );
+        assert_eq!(
+            storage.step_sweep(),
+            Ok(crate::dns::transport::SweepOutcome::Started),
+            "the boundary turn admits the deferred probe"
+        );
+        assert!(storage.dns().has_active_exchange());
+        assert_eq!(
+            storage.refresh_wake(now, false),
+            None,
+            "an active exchange still returns no refresh wake"
+        );
+    });
+}
+
+#[test]
+fn mounted_clock_dns_and_cache_whole_second_projections_agree() {
+    with_boot_stack(|| {
+        let (mut storage, now0) = storage_with_probe_sweep(2);
+        let origin = storage.dns().window_start();
+        assert_eq!(storage.cache_secs(origin), now0);
+        assert_eq!(
+            storage.cache_secs(origin + Duration::from_millis(999)),
+            now0
+        );
+        assert_eq!(
+            storage.cache_secs(origin + Duration::from_secs(1)),
+            now0 + 1
+        );
+        assert_eq!(storage.dns().now_u64(), now0);
+        assert_eq!(
+            storage.dns().now_u64(),
+            storage.cache_secs(Instant::now()),
+            "the mounted DNS and cache projections agree in the same whole second"
+        );
+        assert!(
+            storage
+                .dns_mut()
+                .rewind_clock_for_test(Duration::from_secs(1)),
+            "test clock advance is representable"
+        );
+        let origin = storage.dns().window_start();
+        storage.mount_clock(origin, now0);
+        assert_eq!(
+            storage.cache_secs(origin + Duration::from_secs(1)),
+            now0 + 1
+        );
+        assert_eq!(storage.dns().now_u64(), now0 + 1);
+        assert_eq!(
+            storage.dns().now_u64(),
+            storage.cache_secs(Instant::now()),
+            "both projections agree at the next whole-second boundary"
+        );
+    });
+}

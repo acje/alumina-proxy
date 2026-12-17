@@ -739,6 +739,35 @@ struct ProbeSweep {
     current: Option<ActiveResolver>,
 }
 
+/// A resolved unprobed sweep target ready to start once the shared start
+/// entitlement is claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SweepProbeTarget {
+    index: usize,
+    target: ActiveResolver,
+}
+
+/// The pure next step of the post-window probe sweep, computed without
+/// relocating, starting, or mutating transport state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepNext {
+    Completed,
+    InFlight,
+    Ready(SweepProbeTarget),
+}
+
+/// The typed outcome of one probe-sweep admission step: no active sweep, a
+/// probe already in flight, completion with verdicts taken, a deferred
+/// admission bounded by the shared start guard, or a probe started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepOutcome {
+    Inactive,
+    InFlight,
+    Completed,
+    Deferred { until: u64 },
+    Started,
+}
+
 /// A latched corroboration request: a sustained-negative incident opened for an
 /// admitted name and the resolver set holds at least two resolvers, so a
 /// different configured resolver must be cross-checked once against the active
@@ -1879,6 +1908,36 @@ impl StartupDns {
     #[cfg(test)]
     pub(crate) const fn exhaust_tokens_for_test(&mut self) {
         self.token_gen = usize::MAX;
+    }
+
+    /// Test-only deterministic clock seam that moves the window origin back by
+    /// `elapsed` when representable, so whole-second projections can be
+    /// exercised at a future boundary without waiting on wall time.
+    #[cfg(test)]
+    pub(crate) fn rewind_clock_for_test(&mut self, elapsed: Duration) -> bool {
+        match self.start.checked_sub(elapsed) {
+            Some(start) => {
+                self.start = start;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Test-only deterministic completion seam that concludes the currently
+    /// active exchange through the real success path without network I/O, so
+    /// a probe-sweep test can advance to the next probe within one clock second.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ExchangeInactive` when no exchange is active, or the
+    /// underlying transport error from the success settlement.
+    #[cfg(test)]
+    pub(crate) fn conclude_active_for_test(&mut self) -> Result<(), StartupDnsError> {
+        if self.active.take().is_none() {
+            return Err(StartupDnsError::ExchangeInactive);
+        }
+        self.on_exchange_succeeded()
     }
 
     /// Test-only clock seam that pins the whole-second DNS epoch clock to its
@@ -3699,9 +3758,9 @@ impl StartupDns {
     /// Test-only seam seeding the post-window probe sweep directly, so a
     /// serving-loop test can exercise the `sweep_active` deferral guard without
     /// a startup window or a real probe dial. The probe target is seeded
-    /// `current`, so `sweep_next_probe` defers; `resolvers` stays `None`, so
-    /// `repoint_to_active` never overrides the peer seeded by
-    /// `set_peer_for_test`.
+    /// `current`, so the next-target query reports an in-flight sweep;
+    /// `resolvers` stays `None`, so `repoint_to_active` never overrides the
+    /// peer seeded by `set_peer_for_test`.
     #[cfg(test)]
     #[expect(
         clippy::missing_const_for_fn,
@@ -3762,34 +3821,43 @@ impl StartupDns {
         Ok(())
     }
 
-    /// Starts the next probe of the sweep when idle, returning `true` when the
-    /// sweep has no unprobed resolver left. The transport is relocated onto the
-    /// probe target (closing the retained connection and recording any DoT→plain
-    /// downgrade), then a single primary-allowlist `A` exchange begins with the
-    /// fixed five-second deadline. While a probe is in flight the call defers
-    /// and returns `false`.
-    pub(crate) fn sweep_next_probe(&mut self, fqdn: &Fqdn) -> Result<bool, StartupDnsError> {
-        let (index, target) = {
-            let Some(sweep) = self.probe_sweep.as_ref() else {
-                return Ok(true);
-            };
-            if sweep.current.is_some() || self.active.is_some() {
-                return Ok(false);
-            }
-            let Some(index) = sweep.remaining.iter().position(|&r| r) else {
-                return Ok(true);
-            };
-            let Some(target) = self.active_resolver.with_index(index) else {
-                return Ok(true);
-            };
-            (index, target)
+    /// Queries the next probe-sweep step without relocating, starting, or
+    /// mutating any transport state.
+    pub(crate) fn sweep_next_target(&self) -> SweepNext {
+        let Some(sweep) = self.probe_sweep.as_ref() else {
+            return SweepNext::Completed;
         };
-        self.relocate_for_probe(target)?;
+        if sweep.current.is_some() || self.active.is_some() {
+            return SweepNext::InFlight;
+        }
+        let Some(index) = sweep.remaining.iter().position(|&r| r) else {
+            return SweepNext::Completed;
+        };
+        let Some(target) = self.active_resolver.with_index(index) else {
+            return SweepNext::Completed;
+        };
+        SweepNext::Ready(SweepProbeTarget { index, target })
+    }
+
+    /// Starts the admitted probe target: relocates the transport onto the
+    /// probe target (closing the retained connection and recording any
+    /// DoT→plain downgrade), mints the fixed five-second deadline at actual
+    /// start, begins a single primary-allowlist `A` probe exchange, and records
+    /// the target as current while clearing its remaining marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying fatal DNS exchange or transport error.
+    pub(crate) fn start_sweep_probe(
+        &mut self,
+        fqdn: &Fqdn,
+        target: SweepProbeTarget,
+    ) -> Result<(), StartupDnsError> {
+        if self.active.is_some() {
+            return Err(StartupDnsError::ExchangeActive);
+        }
+        self.relocate_for_probe(target.target)?;
         let deadline = Instant::now() + Duration::from_secs(EXCHANGE_DEADLINE_SECS);
-        // A probe is a pure sensor that never applies cache state (class
-        // ExchangeClass::Probe reaches RecvStep::Published before any cache
-        // apply), so the captured generation is the initial value and is never
-        // compared.
         self.start_exchange(
             fqdn,
             Family::A,
@@ -3802,10 +3870,10 @@ impl StartupDns {
             ExchangeClass::Probe,
         )?;
         if let Some(sweep) = &mut self.probe_sweep {
-            sweep.remaining[index] = false;
-            sweep.current = Some(target);
+            sweep.remaining[target.index] = false;
+            sweep.current = Some(target.target);
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Latches a corroboration request when a sustained-negative incident opens

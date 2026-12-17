@@ -81,6 +81,24 @@ pub enum ScheduleError {
     DeadlineOverflow,
 }
 
+/// The outcome of claiming the shared per-(ordinal, family) whole-second
+/// start entitlement: either this instant owns the slot's start allowance, or
+/// the entitlement is deferred until the earliest allowed whole second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum StartClaim {
+    Claimed,
+    Deferred { until: u64 },
+}
+
+const fn start_guard_allows(slot: &Slot, now: u64) -> bool {
+    slot.not_before <= now
+}
+
+fn next_start_guard(now: u64) -> Result<u64, ScheduleError> {
+    now.checked_add(1).ok_or(ScheduleError::DeadlineOverflow)
+}
+
 /// One fixed schedule slot: one due time per name and family, one in-flight
 /// flag, one start-rate guard, and one independent retry backoff stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -686,7 +704,7 @@ impl Schedules {
                 false => Family::Aaaa,
             };
             let slot = self.slot(name, family);
-            if slot.pending || slot.not_before > now {
+            if slot.pending || !start_guard_allows(slot, now) {
                 continue;
             }
             let Some(due) = slot.due else {
@@ -695,7 +713,7 @@ impl Schedules {
             if due > now {
                 continue;
             }
-            let not_before = now.checked_add(1).ok_or(ScheduleError::DeadlineOverflow)?;
+            let not_before = next_start_guard(now)?;
             let slot = self.slot_mut(name, family);
             slot.pending = true;
             slot.not_before = not_before;
@@ -720,6 +738,82 @@ impl Schedules {
             Some(e) if e <= now => Some(now),
             other => other,
         }
+    }
+
+    /// The earliest whole second at which `name` and `family` may start a
+    /// scheduled exchange, without mutating the table: `now` when the shared
+    /// start guard already allows a start this second, otherwise the guard's
+    /// next allowed whole second.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NameOutOfRange` when `name` is not admitted.
+    pub fn earliest_start_at(
+        &self,
+        name: usize,
+        family: Family,
+        now: u64,
+    ) -> Result<u64, ScheduleError> {
+        self.admit(name)?;
+        let slot = self.slot(name, family);
+        Ok(if start_guard_allows(slot, now) {
+            now
+        } else {
+            slot.not_before
+        })
+    }
+
+    /// Atomically claims the shared per-(ordinal, family) whole-second start
+    /// entitlement at `now`: when the guard allows this second it is advanced
+    /// to `now + 1` and the next selectable wake is recomputed, leaving due,
+    /// pending, backoff, scan rotation, negative streaks, and incidents
+    /// untouched; otherwise the claim is deferred without mutating the table.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NameOutOfRange` when `name` is not admitted, or
+    /// `DeadlineOverflow` when `now == u64::MAX` and the guard cannot be
+    /// advanced; on either error no state changes.
+    pub fn try_claim_start(
+        &mut self,
+        name: usize,
+        family: Family,
+        now: u64,
+    ) -> Result<StartClaim, ScheduleError> {
+        self.admit(name)?;
+        let slot = self.slot(name, family);
+        if !start_guard_allows(slot, now) {
+            return Ok(StartClaim::Deferred {
+                until: slot.not_before,
+            });
+        }
+        let not_before = next_start_guard(now)?;
+        let slot = self.slot_mut(name, family);
+        slot.not_before = not_before;
+        self.recompute_next_due();
+        Ok(StartClaim::Claimed)
+    }
+
+    /// Test-only read of one slot's shared whole-second start guard, so a
+    /// caller asserting an expected sweep-claim delta can isolate exactly that
+    /// field while comparing every other schedule field untouched.
+    #[cfg(test)]
+    pub(crate) const fn start_guard_for_test(&self, name: usize, family: Family) -> u64 {
+        self.slots[name][family_slot(family)].not_before
+    }
+
+    /// Test-only normalization of one slot's shared whole-second start guard
+    /// to a captured pre-turn value without recomputing any dependent field,
+    /// leaving every caller assertion over due, pending, backoff, rotation,
+    /// incidents, `next_due`, and unrelated entries intact.
+    #[cfg(test)]
+    pub(crate) const fn restore_start_guard_for_test(
+        &mut self,
+        name: usize,
+        family: Family,
+        not_before: u64,
+    ) {
+        self.slots[name][family_slot(family)].not_before = not_before;
     }
 }
 

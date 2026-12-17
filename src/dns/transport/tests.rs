@@ -3998,8 +3998,12 @@ mod probe_sweep {
             "every resolver the window exercised is skipped; only the untouched index 2 remains"
         );
         let fqdn = crate::config::Fqdn::parse("example.com:443").expect("fqdn");
-        let done = transport.sweep_next_probe(&fqdn).expect("probe starts");
-        assert!(!done, "the single untouched resolver is probed");
+        let SweepNext::Ready(target) = transport.sweep_next_target() else {
+            panic!("the single untouched resolver is a ready probe target");
+        };
+        transport
+            .start_sweep_probe(&fqdn, target)
+            .expect("probe starts");
         assert_eq!(
             transport.probe_sweep.as_ref().expect("sweep").current,
             Some(active_at(3, 2)),
@@ -4054,13 +4058,17 @@ mod probe_sweep {
         );
     }
     #[test]
-    fn sweep_next_probe_relocates_and_starts_the_first_unprobed_resolver() {
+    fn sweep_start_probe_relocates_and_starts_the_first_unprobed_resolver() {
         let set = resolver_set_of(&["1.1.1.1", "8.8.8.8", "9.9.9.9"]);
         let mut transport = seeded_transport(set);
         transport.maybe_begin_sweep();
         let fqdn = crate::config::Fqdn::parse("example.com:443").expect("fqdn");
-        let done = transport.sweep_next_probe(&fqdn).expect("probe starts");
-        assert!(!done, "the sweep is not done after starting one probe");
+        let SweepNext::Ready(target) = transport.sweep_next_target() else {
+            panic!("the first unprobed resolver is a ready probe target");
+        };
+        transport
+            .start_sweep_probe(&fqdn, target)
+            .expect("probe starts");
         let sweep = transport.probe_sweep.expect("sweep still active");
         assert_eq!(
             sweep.current,
@@ -4092,7 +4100,7 @@ mod probe_sweep {
         );
     }
     #[test]
-    fn sweep_next_probe_returns_done_when_every_resolver_is_probed() {
+    fn sweep_next_target_reports_completed_when_every_resolver_is_probed() {
         let set = resolver_set_of(&["1.1.1.1", "8.8.8.8"]);
         let mut transport = seeded_transport(set);
         transport.probe_sweep = Some(ProbeSweep {
@@ -4107,10 +4115,9 @@ mod probe_sweep {
             ],
             current: None,
         });
-        let fqdn = crate::config::Fqdn::parse("example.com:443").expect("fqdn");
-        let done = transport.sweep_next_probe(&fqdn).expect("no probe starts");
-        assert!(
-            done,
+        assert_eq!(
+            transport.sweep_next_target(),
+            SweepNext::Completed,
             "no unprobed resolver remains, so the sweep is complete"
         );
         assert!(
@@ -4119,17 +4126,20 @@ mod probe_sweep {
         );
     }
     #[test]
-    fn sweep_next_probe_returns_false_while_a_probe_is_in_flight() {
+    fn sweep_next_target_reports_in_flight_while_a_probe_is_in_flight() {
         let set = resolver_set_of(&["1.1.1.1", "8.8.8.8", "9.9.9.9"]);
         let mut transport = seeded_transport(set);
         transport.maybe_begin_sweep();
         let fqdn = crate::config::Fqdn::parse("example.com:443").expect("fqdn");
+        let SweepNext::Ready(target) = transport.sweep_next_target() else {
+            panic!("the first unprobed resolver is a ready probe target");
+        };
         transport
-            .sweep_next_probe(&fqdn)
+            .start_sweep_probe(&fqdn, target)
             .expect("first probe starts");
-        let done = transport.sweep_next_probe(&fqdn).expect("no second probe");
-        assert!(
-            !done,
+        assert_eq!(
+            transport.sweep_next_target(),
+            SweepNext::InFlight,
             "an in-flight probe defers the next probe rather than starting a second one"
         );
         let sweep = transport.probe_sweep.expect("sweep still active");
@@ -4356,10 +4366,12 @@ mod probe_sweep {
         );
 
         // Phase 2: the probe exchange must leave that state byte-for-byte intact.
-        let done = transport
-            .sweep_next_probe(fqdn)
+        let SweepNext::Ready(target) = transport.sweep_next_target() else {
+            panic!("the sole unprobed resolver is a ready probe target");
+        };
+        transport
+            .start_sweep_probe(fqdn, target)
             .expect("the probe exchange starts");
-        assert!(!done, "the sweep is not done after starting the probe");
         let probe_deadline = Instant::now() + Duration::from_secs(5);
         assert!(
             matches!(

@@ -14,10 +14,11 @@ use crate::dns::incident_report::{
     ClosedWindow, EligibleTransition, IncidentReport, IncidentSnapshot, SummaryCache,
 };
 use crate::dns::resolver::MAX_RESOLVERS;
-use crate::dns::schedule::Schedules;
+use crate::dns::schedule::{Schedules, StartClaim};
 use crate::dns::transport::{
     EXCHANGE_DEADLINE_SECS, ExchangeClass, FailureReason, IncidentNote, ProbeVerdict,
-    PublishedKind, STARTUP_WINDOW_SECS, StartupDns, StartupDnsError, StartupReport, TurnResult,
+    PublishedKind, STARTUP_WINDOW_SECS, StartupDns, StartupDnsError, StartupReport, SweepNext,
+    SweepOutcome, TurnResult,
 };
 #[cfg(test)]
 use crate::enforcement::action::DomainOrdinal;
@@ -554,19 +555,36 @@ impl ServeStorage {
     }
 
     /// The absolute wake moment a shared owner folds for one due serving
-    /// refresh, projected purely on the serving clock and schedule with no
-    /// mutation and no transport lease. `None` while an exchange is already
-    /// in flight (its own deadline already bounds the wait, and the owner
-    /// folds [`Self::dns`]'s exchange deadline separately), or when no slot
-    /// is currently selectable — nothing scheduled, or only a consumed
-    /// pending slot. Otherwise the mapped instant: an overdue due wakes
-    /// `now` directly, or after the bounded 100 ms anti-spin floor while the
-    /// post-boot probing sweep is active or the caller is suspended; a
-    /// future due always maps exactly, even under sweep or suspension, so a
-    /// suspended owner still wakes when the refresh becomes due.
+    /// refresh or post-window probe step, projected purely on the serving
+    /// clock and schedule with no mutation and no transport lease. `None`
+    /// while an exchange is already in flight (its own deadline already bounds
+    /// the wait, and the owner folds [`Self::dns`]'s exchange deadline
+    /// separately), or when no slot is currently selectable — nothing
+    /// scheduled, or only a consumed pending slot. While the probe sweep is
+    /// active and idle with a probe target remaining, the exactly mapped
+    /// earliest allowed whole second for the shared `(0, A)` start guard is
+    /// folded (bounded by one second), and a completed sweep folds an
+    /// immediate wake for verdict emission; an inconsistent in-flight sweep
+    /// without an active exchange keeps the existing refresh projection.
+    /// Otherwise the mapped instant: an overdue due wakes `now` directly, or
+    /// after the bounded 100 ms anti-spin floor while the caller is suspended;
+    /// a future due always maps exactly, even under suspension, so a suspended
+    /// owner still wakes when the refresh becomes due.
     pub(crate) fn refresh_wake(&self, now: Instant, overdue_suspended: bool) -> Option<Instant> {
         if self.dns.has_active_exchange() {
             return None;
+        }
+        if self.dns.sweep_active() {
+            match self.dns.sweep_next_target() {
+                SweepNext::Ready(_) => {
+                    let secs = self.cache_secs(now);
+                    let until = self.schedules.earliest_start_at(0, Family::A, secs).ok()?;
+                    let wake = self.schedule_due_instant(until);
+                    return Some(if wake <= now { now } else { wake });
+                }
+                SweepNext::Completed => return Some(now),
+                SweepNext::InFlight => {}
+            }
         }
         let due = self.schedules.next_selectable_due(self.cache_secs(now))?;
         let wake = self.schedule_due_instant(due);
@@ -1307,30 +1325,53 @@ impl ServeStorage {
     }
 
     /// Advances the post-window probe sweep one step on the retained transport:
-    /// begins the sweep on the first call, starts the next probe once the
-    /// previous concludes, and emits the single `resolver_probe` record when no
-    /// unprobed resolver remains. The sweep never relocates a healthy active
-    /// transport — the pre-sweep active resolver is restored after each probe —
-    /// and is mutually exclusive with failback (§Configuration & DNS).
+    /// begins the sweep on the first call, queries the pure next target, and
+    /// admits a probe start through the shared `(0, A)` whole-second start
+    /// entitlement before relocating or starting; completion takes and emits
+    /// the single `resolver_probe` record without consulting the guard. A
+    /// deferred admission mutates nothing and leaves the probe state exactly
+    /// as queried. The sweep never relocates a healthy active transport — the
+    /// pre-sweep active resolver is restored after each probe — and is
+    /// mutually exclusive with failback (§Configuration & DNS).
     ///
     /// # Errors
     ///
-    /// Returns the underlying fatal DNS exchange or transport error.
-    fn step_sweep(&mut self) -> Result<(), StartupDnsError> {
+    /// Returns the underlying fatal DNS exchange, transport, or schedule error.
+    fn step_sweep(&mut self) -> Result<SweepOutcome, StartupDnsError> {
         self.dns.maybe_begin_sweep();
-        if !self.dns.sweep_active() || self.dns.has_active_exchange() {
-            return Ok(());
+        if !self.dns.sweep_active() {
+            return Ok(SweepOutcome::Inactive);
         }
-        let fqdn = self
-            .config
-            .allowlist()
-            .get(0)
-            .ok_or(StartupDnsError::Cache(CacheError::NameOutOfRange))?;
-        if self.dns.sweep_next_probe(fqdn)? {
-            let verdicts = self.dns.take_sweep_verdicts();
-            self.emit_resolver_probe(verdicts);
+        if self.dns.has_active_exchange() {
+            return Ok(SweepOutcome::InFlight);
         }
-        Ok(())
+        match self.dns.sweep_next_target() {
+            SweepNext::Completed => {
+                let verdicts = self.dns.take_sweep_verdicts();
+                self.emit_resolver_probe(verdicts);
+                Ok(SweepOutcome::Completed)
+            }
+            SweepNext::InFlight => Ok(SweepOutcome::InFlight),
+            SweepNext::Ready(target) => {
+                let fqdn = self
+                    .config
+                    .allowlist()
+                    .get(0)
+                    .ok_or(StartupDnsError::Cache(CacheError::NameOutOfRange))?;
+                let secs = self.dns.now_u64();
+                match self
+                    .schedules
+                    .try_claim_start(0, Family::A, secs)
+                    .map_err(StartupDnsError::from)?
+                {
+                    StartClaim::Deferred { until } => Ok(SweepOutcome::Deferred { until }),
+                    StartClaim::Claimed => {
+                        self.dns.start_sweep_probe(fqdn, target)?;
+                        Ok(SweepOutcome::Started)
+                    }
+                }
+            }
+        }
     }
 
     /// Advances the bounded corroboration exchange one step on the retained
@@ -1810,7 +1851,7 @@ impl ServeStorage {
     /// numeric policy.
     pub(crate) fn prepare_serving_dns_turn(&mut self) -> Result<(), StartupDnsError> {
         self.dns.cancel_retained_startup_exchange();
-        self.step_sweep()?;
+        let _sweep = self.step_sweep()?;
         self.step_corroboration()?;
         self.start_due_serving_refresh()?;
         Ok(())

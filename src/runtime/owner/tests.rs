@@ -2970,10 +2970,17 @@ mod probe_sweep {
             runtime.serving.storage().dns().sweep_active(),
             "sweep must own the first turn"
         );
+        let after_sweep_start = *runtime.serving.storage().schedules();
+        let before_guard = before.start_guard_for_test(0, Family::A);
+        assert!(
+            after_sweep_start.start_guard_for_test(0, Family::A) > before_guard,
+            "the sweep start claims the shared (0,A) whole-second start guard"
+        );
+        let mut normalized_after = after_sweep_start;
+        normalized_after.restore_start_guard_for_test(0, Family::A, before_guard);
         assert_eq!(
-            *runtime.serving.storage().schedules(),
-            before,
-            "sweep leaves due refresh untouched"
+            normalized_after, before,
+            "sweep leaves due refresh, pending, backoff, rotation, incidents, next_due, and unrelated entries untouched apart from the expected (0,A) start-guard claim"
         );
         assert!(
             turn_until(&mut runtime, Some(Duration::from_millis(5)), 200, |r| {

@@ -1500,3 +1500,113 @@ fn refresh_schedule_and_incidents_follow_the_model(tc: hegel::TestCase) {
         .steps(80)
         .run(tc);
 }
+
+#[test]
+fn earliest_start_and_try_claim_share_the_whole_second_guard() {
+    let mut schedules = Schedules::new(2).unwrap();
+    schedules.overwrite_due_at(0, Family::A, 1000).unwrap();
+    schedules.overwrite_due_at(0, Family::Aaaa, 1000).unwrap();
+    schedules.overwrite_due_at(1, Family::A, 1000).unwrap();
+    assert_eq!(
+        schedules.earliest_start_at(0, Family::A, 1000),
+        Ok(1000),
+        "an unclaimed guard allows the current whole second"
+    );
+    assert_eq!(
+        schedules.try_claim_start(0, Family::A, 1000),
+        Ok(StartClaim::Claimed)
+    );
+    assert_eq!(
+        schedules.earliest_start_at(0, Family::A, 1000),
+        Ok(1001),
+        "a claimed guard reports the next allowed whole second"
+    );
+    assert_eq!(
+        schedules.earliest_start_at(0, Family::A, 1001),
+        Ok(1001),
+        "the allowed boundary reports itself"
+    );
+    assert_eq!(
+        schedules.try_claim_start(0, Family::A, 1000),
+        Ok(StartClaim::Deferred { until: 1001 }),
+        "the same whole second is refused with the exact deferred boundary"
+    );
+    let sibling = schedules
+        .select_due(1000)
+        .unwrap()
+        .expect("the sibling family is unaffected by the (0,A) claim");
+    assert_eq!((sibling.name(), sibling.family()), (0, Family::Aaaa));
+    let other = schedules
+        .select_due(1000)
+        .unwrap()
+        .expect("the other ordinal is unaffected by the (0,A) claim");
+    assert_eq!((other.name(), other.family()), (1, Family::A));
+    let next = schedules
+        .select_due(1001)
+        .unwrap()
+        .expect("the claimed slot becomes selectable at the next whole second");
+    assert_eq!((next.name(), next.family()), (0, Family::A));
+}
+
+#[test]
+fn try_claim_start_touches_only_the_guard_and_next_due() {
+    let mut schedules = Schedules::new(2).unwrap();
+    schedules.overwrite_due_at(0, Family::A, 1000).unwrap();
+    schedules.overwrite_due_at(0, Family::Aaaa, 1000).unwrap();
+    schedules.overwrite_due_at(1, Family::A, 950).unwrap();
+    let token = schedules
+        .select_due(1000)
+        .unwrap()
+        .expect("initial selection");
+    assert_eq!((token.name(), token.family()), (0, Family::A));
+    schedules.release_selection(0, Family::A).unwrap();
+    let sibling = schedules
+        .select_due(1000)
+        .unwrap()
+        .expect("sibling selection");
+    assert_eq!((sibling.name(), sibling.family()), (0, Family::Aaaa));
+    schedules
+        .note_exchange_failure(1, Family::A, 1000, FailureReason::Timeout)
+        .expect("seed a failure incident and backoff");
+    let _ = schedules.note_negative_streak(0, 1000);
+    let before = schedules;
+    assert_eq!(
+        schedules.try_claim_start(0, Family::A, 1001),
+        Ok(StartClaim::Claimed)
+    );
+    let mut expected = before;
+    expected.slots[0][0].not_before = 1002;
+    expected.next_due = expected.earliest_selectable_at();
+    assert_eq!(
+        schedules, expected,
+        "claiming the start must leave due, pending, backoff, rotation, streaks, and incidents untouched"
+    );
+    assert_eq!(schedules.due_time(0, Family::A), Ok(Some(1000)));
+    assert_eq!(
+        schedules
+            .select_due(1001)
+            .unwrap()
+            .map(|t| (t.name(), t.family())),
+        Some((1, Family::A)),
+        "rotation and the sibling's state remain as seeded"
+    );
+}
+
+#[test]
+fn try_claim_and_earliest_start_admit_only_configured_names() {
+    let mut schedules = Schedules::new(1).unwrap();
+    let before = schedules;
+    assert_eq!(
+        schedules.earliest_start_at(1, Family::A, 1000),
+        Err(ScheduleError::NameOutOfRange)
+    );
+    assert_eq!(
+        schedules.try_claim_start(1, Family::A, 1000),
+        Err(ScheduleError::NameOutOfRange)
+    );
+    assert_eq!(
+        schedules.try_claim_start(0, Family::A, u64::MAX),
+        Err(ScheduleError::DeadlineOverflow)
+    );
+    assert_eq!(schedules, before, "refused claims must not mutate");
+}
