@@ -824,15 +824,11 @@ impl ServeStorage {
     /// Opens a window for every name already in incident, seeded with its open-time snapshot.
     fn note_open_incidents(&mut self, secs: u64, handoff: Option<u64>) {
         for ordinal in 0..self.config.allowlist().len() {
-            let in_incident = Family::ALL.iter().any(|&family| {
-                matches!(
-                    self.schedules.incident(ordinal, family),
-                    Some(crate::dns::schedule::TypeIncident::Open { .. })
-                )
-            });
+            let in_incident = self.schedules.ordinal_in_incident(ordinal);
             if in_incident {
                 let snapshot = self.incident_snapshot(ordinal);
-                self.observe_incident(ordinal, secs, handoff, snapshot);
+                let opened_at = handoff.or_else(|| self.schedules.ordinal_opened_at(ordinal));
+                self.observe_incident(ordinal, secs, opened_at, snapshot);
             }
         }
     }
@@ -881,17 +877,12 @@ impl ServeStorage {
     /// Closes the window of every fully recovered name, emitting its info-level partial summary.
     fn close_recovered_windows(&mut self, secs: u64) {
         for ordinal in 0..self.config.allowlist().len() {
-            let both_closed = Family::ALL.iter().all(|&family| {
-                matches!(
-                    self.schedules.incident(ordinal, family),
-                    Some(crate::dns::schedule::TypeIncident::Closed)
-                )
-            });
+            let in_incident = self.schedules.ordinal_in_incident(ordinal);
             // L1: a full recovery coinciding with the boundary turn closes a
             // zero-duration partial window ([secs, secs)); its info summary is
             // vacuous (all counters 0, no meaningful partial window) and is
             // suppressed.
-            if both_closed
+            if !in_incident
                 && let Some(closed) = self.incident_report.close_window(ordinal, secs)
                 && closed.duration() > 0
             {

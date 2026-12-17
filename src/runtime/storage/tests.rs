@@ -2158,3 +2158,184 @@ fn mounted_clock_dns_and_cache_whole_second_projections_agree() {
         );
     });
 }
+
+fn seed_sustained_negative_incident(storage: &mut ServeStorage, opened_at: u64) {
+    use crate::dns::schedule::{INCIDENT_N, INCIDENT_WINDOW, IncidentTransition};
+
+    let prior = opened_at.saturating_sub(INCIDENT_WINDOW);
+    for _ in 0..(INCIDENT_N - 1) {
+        assert_eq!(
+            storage.schedules_mut().note_negative_streak(0, prior),
+            IncidentTransition::None,
+            "below the threshold the sustained streak stays clear"
+        );
+    }
+    assert_eq!(
+        storage.schedules_mut().note_negative_streak(0, opened_at),
+        IncidentTransition::Opened,
+        "the threshold transition opens the sustained incident at its causal second"
+    );
+}
+
+#[test]
+fn sustained_only_incident_opens_window_with_exchange_only_snapshot() {
+    let mut storage = booted(1, 0);
+    let origin = Instant::now();
+    storage.mount_clock(origin, 0);
+    seed_sustained_negative_incident(&mut storage, 3607);
+    assert!(matches!(
+        storage.schedules().incident(0, Family::A),
+        Some(crate::dns::schedule::TypeIncident::Closed)
+    ));
+    assert!(matches!(
+        storage.schedules().incident(0, Family::Aaaa),
+        Some(crate::dns::schedule::TypeIncident::Closed)
+    ));
+    storage.report_incident_if_due(origin + Duration::from_secs(3610));
+    assert_eq!(
+        storage.incident_snapshot(0),
+        [None, None],
+        "a sustained-only incident never fabricates a per-family exchange snapshot"
+    );
+    let closed = storage
+        .incident_report
+        .close_window(0, 3610)
+        .expect("sustained-only incident must open its reporting window");
+    assert_eq!(
+        closed.window_start, 3607,
+        "the window must be anchored at the causal sustained opening second"
+    );
+}
+
+#[test]
+fn sustained_threshold_off_bucket_anchors_at_transition_second_not_observation() {
+    let mut storage = booted(1, 0);
+    let origin = Instant::now();
+    storage.mount_clock(origin, 0);
+    seed_sustained_negative_incident(&mut storage, 3607);
+    storage.report_incident_if_due(origin + Duration::from_secs(3608));
+    let closed = storage
+        .incident_report
+        .close_window(0, 3608)
+        .expect("the observation at 3608 must open the already-in-incident window");
+    assert_eq!(
+        closed.window_start, 3607,
+        "the off-bucket threshold second 3607, not the observation second 3608, is the epoch"
+    );
+}
+
+#[test]
+fn overlapping_exchange_incident_does_not_close_or_restart_sustained_window() {
+    let mut storage = booted(1, 0);
+    let origin = Instant::now();
+    storage.mount_clock(origin, 0);
+    seed_sustained_negative_incident(&mut storage, 3607);
+    storage.report_incident_if_due(origin + Duration::from_secs(3608));
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::A, 3700, FailureReason::Timeout)
+        .expect("open overlapping A exchange incident");
+    storage.report_incident_if_due(origin + Duration::from_secs(3701));
+    assert!(matches!(
+        storage.schedules().incident(0, Family::A),
+        Some(crate::dns::schedule::TypeIncident::Open { .. })
+    ));
+    storage
+        .schedules_mut()
+        .clear_exchange_incident(0, Family::A, 3800)
+        .expect("recover overlapping A exchange incident");
+    storage.report_incident_if_due(origin + Duration::from_secs(3801));
+    assert_eq!(
+        storage.logs().len(),
+        0,
+        "recovering the exchange family while the sustained incident remains must emit no closure"
+    );
+    let closed = storage
+        .incident_report
+        .close_window(0, 3802)
+        .expect("the sustained window must remain open");
+    assert_eq!(
+        closed.window_start, 3607,
+        "the sustained window must not be closed or restarted by the overlapping exchange incident"
+    );
+}
+
+#[test]
+fn positive_recovery_closes_sustained_only_window_with_one_info_summary() {
+    use crate::dns::schedule::IncidentTransition;
+
+    let mut storage = booted(1, 0);
+    let origin = Instant::now();
+    storage.mount_clock(origin, 0);
+    seed_sustained_negative_incident(&mut storage, 3607);
+    storage.report_incident_if_due(origin + Duration::from_secs(3608));
+    assert_eq!(storage.logs().len(), 0, "opening emits no summary");
+    assert_eq!(
+        storage.schedules_mut().reset_negative_streak(0),
+        IncidentTransition::Closed
+    );
+    storage.report_incident_if_due(origin + Duration::from_secs(3610));
+    assert_eq!(
+        storage.logs().len(),
+        1,
+        "recovery must emit exactly one info summary"
+    );
+    let record = storage
+        .logs()
+        .last_record_bytes()
+        .expect("recovered sustained window summary");
+    let text = std::str::from_utf8(record).expect("utf8 summary");
+    assert!(
+        text.starts_with("level=info kind=incident_summary ")
+            && text.contains("window_start=3607")
+            && text.contains("window_end=3610")
+            && text.contains("duration=3"),
+        "the recovered sustained window must close at its causal epoch: {text}"
+    );
+    assert!(
+        storage.incident_report.close_window(0, 3611).is_none(),
+        "the recovered window is closed once"
+    );
+
+    let mut zero = booted(1, 0);
+    zero.mount_clock(origin, 0);
+    seed_sustained_negative_incident(&mut zero, 3607);
+    zero.report_incident_if_due(origin + Duration::from_secs(3607));
+    assert_eq!(zero.logs().len(), 0);
+    assert_eq!(
+        zero.schedules_mut().reset_negative_streak(0),
+        IncidentTransition::Closed
+    );
+    zero.report_incident_if_due(origin + Duration::from_secs(3607));
+    assert_eq!(
+        zero.logs().len(),
+        0,
+        "L1 zero-duration recovery summary must be suppressed"
+    );
+    assert!(
+        zero.incident_report.close_window(0, 3607).is_none(),
+        "the zero-duration window is still closed despite summary suppression"
+    );
+}
+
+#[test]
+fn startup_handoff_anchor_wins_over_sustained_opened_epoch() {
+    let mut storage = booted(1, 0);
+    let origin = Instant::now();
+    storage.mount_clock(origin, 0);
+    seed_sustained_negative_incident(&mut storage, 3607);
+    assert_eq!(
+        storage.schedules().ordinal_opened_at(0),
+        Some(3607),
+        "the schedule knows the sustained opening epoch"
+    );
+    storage.note_open_incidents(90, Some(90));
+    let closed = storage
+        .incident_report
+        .close_window(0, 91)
+        .expect("the startup handoff opens the window");
+    assert_eq!(
+        closed.window_start, 90,
+        "startup handoff Some(secs) must win over the schedule's sustained epoch"
+    );
+}

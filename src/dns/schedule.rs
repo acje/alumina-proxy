@@ -139,20 +139,29 @@ impl DueToken {
 }
 
 /// The per-name sustained-negative streak state: the consecutive validated
-/// NXDOMAIN count, the distinct whole-hour windows the streak has spanned, and
-/// the last window the streak touched. NODATA and exchange failures never
-/// touch it; a validated positive (either family) resets it.
+/// NXDOMAIN count, the distinct whole-hour windows the streak has spanned, the
+/// last window the streak touched, and the whole second at which the streak
+/// last transitioned into incident. NODATA and exchange failures never touch
+/// it; a validated positive (either family) resets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NegativeStreak {
     count: u8,
     windows: u8,
     last_window: u64,
+    opened_at: u64,
+}
+
+impl NegativeStreak {
+    const fn in_incident(&self) -> bool {
+        self.count >= INCIDENT_N && self.windows >= INCIDENT_M
+    }
 }
 
 const STREAK_CLEAR: NegativeStreak = NegativeStreak {
     count: 0,
     windows: 0,
     last_window: u64::MAX,
+    opened_at: 0,
 };
 
 /// The incident-state delta one validated outcome produces for a name:
@@ -486,6 +495,43 @@ impl Schedules {
         Some(self.exchange_incidents[name][family_slot(family)])
     }
 
+    /// Whether `ordinal` is in incident: any per-family exchange incident is
+    /// open, or the sustained-negative streak remains in incident. An
+    /// out-of-range ordinal is not in incident.
+    pub(crate) fn ordinal_in_incident(&self, ordinal: usize) -> bool {
+        if ordinal >= self.name_count() {
+            return false;
+        }
+        Family::ALL.iter().any(|&family| {
+            matches!(
+                self.incident(ordinal, family),
+                Some(TypeIncident::Open { .. })
+            )
+        }) || self.negative_streaks[ordinal].in_incident()
+    }
+
+    /// The earliest authoritative opening second of `ordinal`'s incident: the
+    /// minimum across every open per-family exchange incident and the
+    /// sustained-negative incident when it is in incident, or `None` when the
+    /// ordinal is not in incident.
+    pub(crate) fn ordinal_opened_at(&self, ordinal: usize) -> Option<u64> {
+        if !self.ordinal_in_incident(ordinal) {
+            return None;
+        }
+        let mut earliest: Option<u64> = None;
+        for family in Family::ALL {
+            if let Some(TypeIncident::Open { opened_at, .. }) = self.incident(ordinal, family) {
+                earliest = Some(earliest.map_or(opened_at, |current| current.min(opened_at)));
+            }
+        }
+        let streak = &self.negative_streaks[ordinal];
+        if streak.in_incident() {
+            earliest =
+                Some(earliest.map_or(streak.opened_at, |current| current.min(streak.opened_at)));
+        }
+        earliest
+    }
+
     /// Records a validated NXDOMAIN for the whole name.
     ///
     /// With an SOA, both families are scheduled for the negative refresh from
@@ -566,15 +612,16 @@ impl Schedules {
         now: u64,
     ) -> IncidentTransition {
         let streak = &mut self.negative_streaks[name];
-        let was_incident = streak.count >= INCIDENT_N && streak.windows >= INCIDENT_M;
+        let was_incident = streak.in_incident();
         streak.count = streak.count.saturating_add(1);
         let window = now / INCIDENT_WINDOW;
         if window != streak.last_window {
             streak.windows = streak.windows.saturating_add(1);
             streak.last_window = window;
         }
-        let is_incident = streak.count >= INCIDENT_N && streak.windows >= INCIDENT_M;
+        let is_incident = streak.in_incident();
         if is_incident && !was_incident {
+            streak.opened_at = now;
             IncidentTransition::Opened
         } else {
             IncidentTransition::None
@@ -585,7 +632,7 @@ impl Schedules {
     /// (either family) and returns whether an open incident closed.
     pub(crate) const fn reset_negative_streak(&mut self, name: usize) -> IncidentTransition {
         let streak = &mut self.negative_streaks[name];
-        let was_incident = streak.count >= INCIDENT_N && streak.windows >= INCIDENT_M;
+        let was_incident = streak.in_incident();
         *streak = STREAK_CLEAR;
         if was_incident {
             IncidentTransition::Closed

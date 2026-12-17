@@ -1610,3 +1610,78 @@ fn try_claim_and_earliest_start_admit_only_configured_names() {
     );
     assert_eq!(schedules, before, "refused claims must not mutate");
 }
+
+#[test]
+fn ordinal_incident_predicate_and_epoch_cover_exchange_and_sustained_sources() {
+    use crate::dns::schedule::TypeIncident;
+
+    let mut schedules = Schedules::new(2).unwrap();
+    assert!(!schedules.ordinal_in_incident(0));
+    assert_eq!(schedules.ordinal_opened_at(0), None);
+    assert!(!schedules.ordinal_in_incident(7));
+    assert_eq!(schedules.ordinal_opened_at(7), None);
+
+    for _ in 0..(INCIDENT_N - 1) {
+        assert_eq!(
+            schedules.note_negative_streak(0, 0),
+            IncidentTransition::None
+        );
+    }
+    assert_eq!(
+        schedules.note_negative_streak(0, 3607),
+        IncidentTransition::Opened
+    );
+    assert!(schedules.ordinal_in_incident(0));
+    assert_eq!(schedules.ordinal_opened_at(0), Some(3607));
+    assert!(!schedules.ordinal_in_incident(1));
+    assert_eq!(schedules.ordinal_opened_at(1), None);
+    assert_eq!(
+        schedules.note_negative_streak(0, 7207),
+        IncidentTransition::None
+    );
+    assert_eq!(
+        schedules.ordinal_opened_at(0),
+        Some(3607),
+        "further sustained NXDOMAINs must not move the opening epoch"
+    );
+    assert!(matches!(
+        schedules.incident(0, Family::A),
+        Some(TypeIncident::Closed)
+    ));
+
+    schedules
+        .note_exchange_failure(0, Family::A, 4000, FailureReason::Timeout)
+        .unwrap();
+    assert_eq!(
+        schedules.ordinal_opened_at(0),
+        Some(3607),
+        "the minimum of the sustained and exchange epochs is authoritative"
+    );
+    schedules
+        .note_exchange_failure(0, Family::Aaaa, 3500, FailureReason::Timeout)
+        .unwrap();
+    assert_eq!(
+        schedules.ordinal_opened_at(0),
+        Some(3500),
+        "an earlier open exchange family supplies the minimum epoch"
+    );
+    schedules
+        .clear_exchange_incident(0, Family::A, 5000)
+        .unwrap();
+    schedules
+        .clear_exchange_incident(0, Family::Aaaa, 5000)
+        .unwrap();
+    assert_eq!(schedules.ordinal_opened_at(0), Some(3607));
+    assert_eq!(
+        schedules.reset_negative_streak(0),
+        IncidentTransition::Closed
+    );
+    assert!(!schedules.ordinal_in_incident(0));
+    assert_eq!(schedules.ordinal_opened_at(0), None);
+
+    schedules
+        .note_exchange_failure(1, Family::Aaaa, 1234, FailureReason::Connect)
+        .unwrap();
+    assert!(schedules.ordinal_in_incident(1));
+    assert_eq!(schedules.ordinal_opened_at(1), Some(1234));
+}
