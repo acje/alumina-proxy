@@ -48,6 +48,14 @@ const SCHEDULE_FAR_FUTURE_SECS: u64 = 365 * 24 * 60 * 60 * 10;
 /// decision retains residue, while an exit decision counts it as stranded.
 const STARTUP_DRAIN_TURNS: usize = 6;
 
+/// A causal full-recovery transition observed on one serving turn: the
+/// ordinal that left incident and the causal publication second it cleared at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IncidentClear {
+    pub ordinal: usize,
+    pub secs: u64,
+}
+
 /// The retained serving storage initialized once before the postboot phase.
 /// One worker owns the cache, refresh schedules, and the single DNS transport
 /// with its fixed response workspace, plus the fixed tunnel-slot lifecycle and
@@ -813,12 +821,31 @@ impl ServeStorage {
     /// hostname incident recovery with an info-level final partial summary.
     /// Best-effort under the log-drop policy; window counters reset at rotation
     /// even when enqueueing fails.
+    #[cfg(test)]
     pub(crate) fn report_incident_if_due(&mut self, now: Instant) {
+        self.report_incident_if_due_inner(now, None);
+    }
+
+    /// The clear-carrying report pass: a causal full recovery closes its
+    /// ordinal's window at the causal second before the regular pass runs, so
+    /// hourly rotation can still partition any elapsed full window and the
+    /// final info summary carries the actual partial duration. The record
+    /// order remains hourly error, eligible transitions, then final info.
+    pub(crate) fn report_incident_if_due_inner(
+        &mut self,
+        now: Instant,
+        clear: Option<IncidentClear>,
+    ) {
         let secs = self.cache_secs(now);
+        let final_window = clear.and_then(|c| {
+            self.incident_report
+                .close_window(c.ordinal, c.secs)
+                .map(|closed| (c.ordinal, closed))
+        });
         self.note_open_incidents(secs, None);
         self.rotate_and_emit_summaries(secs);
         self.reconcile_eligible_names(secs);
-        self.close_recovered_windows(secs);
+        self.close_recovered_windows(secs, final_window);
     }
 
     /// Opens a window for every name already in incident, seeded with its open-time snapshot.
@@ -875,7 +902,12 @@ impl ServeStorage {
     }
 
     /// Closes the window of every fully recovered name, emitting its info-level partial summary.
-    fn close_recovered_windows(&mut self, secs: u64) {
+    fn close_recovered_windows(&mut self, secs: u64, final_window: Option<(usize, ClosedWindow)>) {
+        if let Some((ordinal, closed)) = final_window
+            && closed.duration() > 0
+        {
+            self.emit_incident_summary(ordinal, closed, Level::Info);
+        }
         for ordinal in 0..self.config.allowlist().len() {
             let in_incident = self.schedules.ordinal_in_incident(ordinal);
             // L1: a full recovery coinciding with the boundary turn closes a
@@ -961,16 +993,19 @@ impl ServeStorage {
     /// One cooperative DNS turn on the single retained transport: advances the
     /// outstanding exchange to its next phase when the shared owner has
     /// observed freshness or its deadline, folding the cache and refresh
-    /// schedules into the existing subscription. Returns `None` while no
-    /// exchange is in progress, so an idle owner treats it as no work rather
-    /// than an error.
+    /// schedules into the existing subscription. Returns the turn result and
+    /// any causal full-recovery clear harvested from the `AfterCommit` observer
+    /// second; the result is `None` while no exchange is in progress, so an
+    /// idle owner treats it as no work rather than an error.
     ///
     /// # Errors
     ///
     /// Returns the underlying fatal DNS exchange or transport error.
-    pub(crate) fn advance_dns(&mut self) -> Result<Option<TurnResult>, StartupDnsError> {
+    pub(crate) fn advance_dns(
+        &mut self,
+    ) -> Result<(Option<TurnResult>, Option<IncidentClear>), StartupDnsError> {
         let Some(ordinal) = self.dns.active_ordinal() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let family = self.active_exchange_family;
         let fqdn = self
@@ -978,6 +1013,8 @@ impl ServeStorage {
             .allowlist()
             .get(ordinal)
             .ok_or(StartupDnsError::Cache(CacheError::NameOutOfRange))?;
+        let was_in_incident = self.schedules.ordinal_in_incident(ordinal);
+        let mut causal_after: Option<u64> = None;
         let mut view = AssuranceView {
             config: &self.config,
             origin: self.origin,
@@ -987,6 +1024,9 @@ impl ServeStorage {
             logs: &mut self.logs,
         };
         let mut observer = |phase, cache: &Cache, name, secs, now| {
+            if matches!(phase, crate::dns::ObservationPhase::AfterCommit) {
+                causal_after = Some(secs);
+            }
             if let Err(err) = view.observe(cache, ordinal, name, secs, now) {
                 let phase = match phase {
                     crate::dns::ObservationPhase::BeforeCommit => "before",
@@ -1002,23 +1042,29 @@ impl ServeStorage {
             &mut self.schedules,
             &mut observer,
         )?;
+        let clear = if was_in_incident && !self.schedules.ordinal_in_incident(ordinal) {
+            causal_after.map(|secs| IncidentClear { ordinal, secs })
+        } else {
+            None
+        };
         self.drain_common_monitor_facts();
         self.drain_incident_notes();
         let secs = self.cache_secs(Instant::now());
+        let turn_secs = clear.as_ref().map_or(secs, |c| c.secs);
         if let Some(family) = family {
-            self.note_turn_incident(ordinal, family, secs, &result);
+            self.note_turn_incident(ordinal, family, turn_secs, &result);
         }
         if !matches!(result, TurnResult::Pending) {
             self.active_exchange_family = None;
         }
-        Ok(Some(result))
+        Ok((Some(result), clear))
     }
 
     fn note_turn_incident(
         &mut self,
         ordinal: usize,
         family: Family,
-        secs: u64,
+        turn_secs: u64,
         result: &TurnResult,
     ) {
         match result {
@@ -1027,13 +1073,14 @@ impl ServeStorage {
                 self.incident_report.note_exchange_failure(
                     ordinal,
                     family,
-                    secs,
+                    turn_secs,
                     reason.as_str(),
                     origin,
                 );
             }
             TurnResult::Published(PublishedKind::ResolvedPositive) => {
-                self.incident_report.note_positive(ordinal, family, secs);
+                self.incident_report
+                    .note_positive(ordinal, family, turn_secs);
             }
             _ => {}
         }
@@ -1043,14 +1090,16 @@ impl ServeStorage {
     /// resolver, advances through the shared [`Self::advance_dns`], and emits
     /// the per-failure `exchange_failed` record only when the advance settled
     /// as `Failed`.
-    pub(crate) fn advance_dns_serving(&mut self) -> Result<Option<TurnResult>, StartupDnsError> {
+    pub(crate) fn advance_dns_serving(
+        &mut self,
+    ) -> Result<(Option<TurnResult>, Option<IncidentClear>), StartupDnsError> {
         let identity = self.dns.active_identity();
         let resolver = self.dns.current_resolver_index();
-        let result = self.advance_dns()?;
+        let (result, clear) = self.advance_dns()?;
         if let Some(TurnResult::Failed(reason)) = &result {
             self.note_exchange_failed(identity, *reason, resolver);
         }
-        Ok(result)
+        Ok((result, clear))
     }
 
     /// Emits the per-failure `exchange_failed` record for a counted
@@ -2037,11 +2086,11 @@ mod assurance_bridge_tests {
             crate::alloc::run_phase(crate::alloc::Phase::BackgroundRefresh, || {
                 loop {
                     match storage.advance_dns_serving().unwrap() {
-                        Some(TurnResult::Pending) => {
+                        (Some(TurnResult::Pending), _) => {
                             storage.dns.wait_dns_readiness(deadline).unwrap();
                         }
-                        Some(result) => break result,
-                        None => panic!("serving exchange vanished"),
+                        (Some(result), _) => break result,
+                        (None, _) => panic!("serving exchange vanished"),
                     }
                 }
             });
@@ -2203,10 +2252,10 @@ mod assurance_bridge_tests {
             .unwrap();
         loop {
             match storage.advance_dns_serving().unwrap() {
-                Some(TurnResult::Pending) => {
+                (Some(TurnResult::Pending), _) => {
                     storage.dns.wait_dns_readiness(deadline).unwrap();
                 }
-                Some(TurnResult::Published(_)) => break,
+                (Some(TurnResult::Published(_)), _) => break,
                 other => panic!("negative publication failed: {other:?}"),
             }
         }
@@ -2323,10 +2372,10 @@ mod assurance_bridge_tests {
                 .unwrap();
             loop {
                 match storage.advance_dns_serving().unwrap() {
-                    Some(TurnResult::Pending) => {
+                    (Some(TurnResult::Pending), _) => {
                         storage.dns.wait_dns_readiness(deadline).unwrap();
                     }
-                    Some(TurnResult::Published(_)) => break,
+                    (Some(TurnResult::Published(_)), _) => break,
                     other => panic!("publication failed: {other:?}"),
                 }
             }

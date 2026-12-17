@@ -15,7 +15,7 @@ use mio::net::TcpListener;
 
 use crate::dns::transport::{STARTUP_WINDOW_SECS, StartupDnsError, TurnResult};
 use crate::runtime::reactor::{ServeError, ServingLoop, Shutdown, ShutdownExit};
-use crate::runtime::storage::{ServeStorage, StartupError, StartupOutcome};
+use crate::runtime::storage::{IncidentClear, ServeStorage, StartupError, StartupOutcome};
 
 /// The bounded number of cooperative DNS advances a single owner turn may make,
 /// so a chatty or stalled peer can never starve traffic within a turn.
@@ -352,6 +352,7 @@ impl Runtime {
         {
             self.dns_advances_last_turn = 0;
         }
+        let mut clear: Option<IncidentClear> = None;
         if !self.serving.is_shutdown() {
             self.serving
                 .storage_mut()
@@ -361,7 +362,7 @@ impl Runtime {
             let sendable = self.dns_sendable_without_wait();
             let deadline_due = self.dns_deadline_due();
             if event_seen || sendable || deadline_due {
-                self.cooperative_dns_turn()?;
+                clear = self.cooperative_dns_turn()?;
             }
             self.serving.sync_dns_shared()?;
         }
@@ -370,7 +371,7 @@ impl Runtime {
             .report_monitor_if_due(Instant::now(), false);
         self.serving
             .storage_mut()
-            .report_incident_if_due(Instant::now());
+            .report_incident_if_due_inner(Instant::now(), clear);
         self.serving.storage_mut().logs_mut().drain_sink();
         if !self.serving.is_shutdown() && self.serving.storage().logs().sink_has_failed() {
             std::process::exit(EX_IOERR);
@@ -453,22 +454,23 @@ impl Runtime {
         }
     }
 
-    fn cooperative_dns_turn(&mut self) -> Result<(), ServeError> {
+    fn cooperative_dns_turn(&mut self) -> Result<Option<IncidentClear>, ServeError> {
         for _ in 0..DNS_ADVANCE_BOUND {
             #[cfg(test)]
             {
                 self.dns_advances_last_turn += 1;
             }
-            match self.serving.storage_mut().advance_dns_serving()? {
+            let (result, clear) = self.serving.storage_mut().advance_dns_serving()?;
+            match result {
                 Some(TurnResult::Pending) => {}
                 None
                 | Some(TurnResult::Published(_) | TurnResult::Failed(_) | TurnResult::Superseded) =>
                 {
-                    break;
+                    return Ok(clear);
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

@@ -11923,7 +11923,7 @@ fn start_waiting_dns_exchange(serving: &mut ServingLoop) -> Instant {
         }
         assert!(matches!(
             serving.storage_mut().advance_dns_serving().unwrap(),
-            Some(TurnResult::Pending)
+            (Some(TurnResult::Pending), _)
         ));
         serving
             .sync_dns_shared()

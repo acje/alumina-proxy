@@ -390,8 +390,12 @@ fn reopened_incident_reports_only_the_family_that_is_actually_failing() {
         ],
     );
     let recovered = rep.close_window(0, 5000).expect("full recovery close");
-    assert_eq!(recovered.incident[0], Some((1000, "connect", Some(0))));
-    assert_eq!(recovered.incident[1], Some((1010, "timeout", Some(1))));
+    let hourly = rep.take_pending_summary(0).expect("hourly partition");
+    assert_eq!((hourly.window_start, hourly.window_end), (1000, 4600));
+    assert_eq!(hourly.incident[0], Some((1000, "connect", Some(0))));
+    assert_eq!(hourly.incident[1], Some((1010, "timeout", Some(1))));
+    assert_eq!((recovered.window_start, recovered.window_end), (4600, 5000));
+    assert_eq!(recovered.incident, [None, None]);
 
     // A later one-family incident on the same name: only family A fails. Its
     // summary is the operator's attribution record, so it must not re-report
@@ -468,4 +472,21 @@ fn recorded_family_stays_recorded_while_the_window_is_open() {
     let closed = rep.close_window(0, 2500).expect("closed");
     assert_eq!(closed.incident[0], Some((1000, "connect", Some(0))));
     assert_eq!(closed.incident[1], Some((2000, "timeout", Some(1))));
+}
+
+#[test]
+fn close_window_rotates_due_hourly_before_capturing_final_remainder() {
+    let mut rep = IncidentReport::new();
+    rep.note_incident_open(0, 3607, [None, None]);
+    rep.note_exchange_attempt(0, Family::A, 4000);
+    let closed = rep.close_window(0, 7212).expect("final remainder");
+    let hourly = rep.take_pending_summary(0).expect("hourly partition");
+    assert_eq!((hourly.window_start, hourly.window_end), (3607, 7207));
+    assert_eq!(hourly.per_type[0].attempts.value, 1);
+    assert_eq!((closed.window_start, closed.window_end), (7207, 7212));
+    assert_eq!(closed.duration(), 5);
+    assert_eq!(
+        closed.per_type[0].attempts.value, 0,
+        "the pre-boundary attempt belongs to the hourly partition only"
+    );
 }

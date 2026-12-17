@@ -2339,3 +2339,595 @@ fn startup_handoff_anchor_wins_over_sustained_opened_epoch() {
         "startup handoff Some(secs) must win over the schedule's sustained epoch"
     );
 }
+
+fn open_sustained_window_at_3607() -> (ServeStorage, Instant) {
+    let mut storage = booted(1, 0);
+    let origin = Instant::now();
+    storage.mount_clock(origin, 0);
+    seed_sustained_negative_incident(&mut storage, 3607);
+    storage.report_incident_if_due(origin + Duration::from_secs(3608));
+    assert_eq!(storage.logs().len(), 0, "opening emits no summary");
+    (storage, origin)
+}
+
+fn install_log_sink(
+    storage: &mut ServeStorage,
+) -> (
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+) {
+    use std::os::unix::net::UnixStream;
+
+    let (reader, writer) = UnixStream::pair().expect("log sink pair");
+    reader.set_nonblocking(true).expect("nonblocking reader");
+    writer.set_nonblocking(true).expect("nonblocking writer");
+    *storage.logs_mut() = crate::log::LogStore::with_fd(&writer).expect("log sink");
+    (reader, writer)
+}
+
+fn drain_log_text(
+    storage: &mut ServeStorage,
+    reader: &mut std::os::unix::net::UnixStream,
+) -> String {
+    use std::io::Read as _;
+
+    storage.logs_mut().drain_sink();
+    let mut text = String::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => text.push_str(std::str::from_utf8(&buf[..n]).expect("utf8 log text")),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("read log sink: {error}"),
+        }
+    }
+    text
+}
+
+fn summary_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.contains("kind=incident_summary "))
+        .collect()
+}
+
+fn drive_active_exchange(
+    storage: &mut ServeStorage,
+    deadline: Instant,
+) -> (
+    Option<crate::dns::transport::TurnResult>,
+    Option<IncidentClear>,
+) {
+    use crate::dns::transport::TurnResult;
+
+    loop {
+        match storage.advance_dns_serving().expect("serving advance") {
+            (Some(TurnResult::Pending), _) => {
+                storage.dns.wait_dns_readiness(deadline).expect("dns wait");
+            }
+            other => return other,
+        }
+    }
+}
+
+#[test]
+fn causal_clear_closes_window_at_c_7206_not_observation_7208() {
+    use crate::dns::schedule::IncidentTransition;
+
+    let (mut storage, origin) = open_sustained_window_at_3607();
+    assert_eq!(
+        storage.schedules_mut().reset_negative_streak(0),
+        IncidentTransition::Closed
+    );
+    storage.report_incident_if_due_inner(
+        origin + Duration::from_secs(7208),
+        Some(IncidentClear {
+            ordinal: 0,
+            secs: 7206,
+        }),
+    );
+    assert_eq!(
+        storage.logs().len(),
+        1,
+        "a causal close at 7206 observed at 7208 emits exactly one Info summary"
+    );
+    let record = storage
+        .logs()
+        .last_record_bytes()
+        .expect("causal final summary");
+    let text = std::str::from_utf8(record).expect("utf8 summary");
+    assert!(
+        text.starts_with("level=info kind=incident_summary ")
+            && text.contains("window_start=3607")
+            && text.contains("window_end=7206")
+            && text.contains("duration=3599"),
+        "the final Info summary must use the causal closing second: {text}"
+    );
+}
+
+#[test]
+fn causal_clear_at_boundary_emits_only_hourly_error() {
+    use crate::dns::schedule::IncidentTransition;
+
+    let (mut storage, origin) = open_sustained_window_at_3607();
+    let (mut reader, _writer) = install_log_sink(&mut storage);
+    assert_eq!(
+        storage.schedules_mut().reset_negative_streak(0),
+        IncidentTransition::Closed
+    );
+    storage.report_incident_if_due_inner(
+        origin + Duration::from_secs(7209),
+        Some(IncidentClear {
+            ordinal: 0,
+            secs: 7207,
+        }),
+    );
+    let text = drain_log_text(&mut storage, &mut reader);
+    let summaries = summary_lines(&text);
+    assert_eq!(summaries.len(), 1, "{text}");
+    assert!(
+        summaries[0].starts_with("level=error ")
+            && summaries[0].contains("window_start=3607")
+            && summaries[0].contains("window_end=7207")
+            && summaries[0].contains("duration=3600"),
+        "{text}"
+    );
+    assert!(
+        storage.incident_report.take_pending_summary(0).is_none(),
+        "the hourly summary is emitted once"
+    );
+}
+
+#[test]
+fn causal_clear_after_boundary_emits_hourly_error_then_final_info() {
+    use crate::dns::schedule::IncidentTransition;
+
+    let (mut storage, origin) = open_sustained_window_at_3607();
+    let (mut reader, _writer) = install_log_sink(&mut storage);
+    assert_eq!(
+        storage.schedules_mut().reset_negative_streak(0),
+        IncidentTransition::Closed
+    );
+    storage.report_incident_if_due_inner(
+        origin + Duration::from_secs(7220),
+        Some(IncidentClear {
+            ordinal: 0,
+            secs: 7212,
+        }),
+    );
+    let text = drain_log_text(&mut storage, &mut reader);
+    let summaries = summary_lines(&text);
+    assert_eq!(summaries.len(), 2, "{text}");
+    assert!(
+        summaries[0].starts_with("level=error ")
+            && summaries[0].contains("window_start=3607")
+            && summaries[0].contains("window_end=7207")
+            && summaries[0].contains("duration=3600"),
+        "{text}"
+    );
+    assert!(
+        summaries[1].starts_with("level=info ")
+            && summaries[1].contains("window_start=7207")
+            && summaries[1].contains("window_end=7212")
+            && summaries[1].contains("duration=5"),
+        "{text}"
+    );
+    assert!(storage.incident_report.take_pending_summary(0).is_none());
+}
+
+#[test]
+fn serving_recovery_uses_causal_publication_second_for_note_positive() {
+    use crate::dns::transport::tests::{Step, spawn_bounded_responder};
+    use crate::dns::transport::{ExchangeClass, TurnResult};
+    use std::net::SocketAddr;
+
+    let responder = spawn_bounded_responder(vec![vec![Step::PositiveA {
+        ttl: 60,
+        octets: [8, 8, 8, 8],
+    }]]);
+    let mut storage = booted(1, 0);
+    publish_a(&mut storage.cache, 0, 7206, 120);
+    let peer = SocketAddr::from(([127, 0, 0, 1], responder.port()));
+    let resolvers = *storage.config.resolver_set();
+    storage
+        .dns_mut()
+        .begin_window(peer, resolvers, 7206, Duration::from_secs(30))
+        .expect("begin window");
+    let dns_start = storage.dns().window_start();
+    let skewed_origin = dns_start
+        .checked_sub(Duration::from_secs(2))
+        .expect("skewed origin");
+    storage.mount_clock(skewed_origin, 7206);
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::A, 3607, FailureReason::Timeout)
+        .expect("open exchange incident");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    storage
+        .start_dns_exchange(0, Family::A, deadline, ExchangeClass::Serving)
+        .expect("start serving exchange");
+    storage
+        .incident_report
+        .note_incident_open(0, 3607, [Some((3607, "timeout", Some(0))), None]);
+    let (result, clear) = drive_active_exchange(&mut storage, deadline);
+    assert!(matches!(result, Some(TurnResult::Published(_))));
+    let clear = clear.expect("causal recovery clear");
+    assert_eq!(
+        (clear.ordinal, clear.secs),
+        (0, 7206),
+        "the clear carries the causal publication second"
+    );
+    assert_eq!(
+        storage.cache_secs(Instant::now()),
+        7208,
+        "the observation second is two seconds later"
+    );
+    assert!(!storage.schedules().ordinal_in_incident(0));
+    assert!(
+        storage.incident_report.take_pending_summary(0).is_none(),
+        "the recovery note must not rotate at observation second 7207"
+    );
+    let closed = storage
+        .incident_report
+        .close_window(0, 7206)
+        .expect("window closes at C");
+    assert_eq!((closed.window_start, closed.window_end), (3607, 7206));
+    assert_eq!(closed.duration(), 3599);
+    responder.finish().expect("join responder");
+}
+
+#[test]
+fn recovering_one_family_while_another_remains_harvests_no_clear_and_window_stays_open() {
+    use crate::dns::schedule::TypeIncident;
+    use crate::dns::transport::tests::{Step, spawn_bounded_responder};
+    use crate::dns::transport::{ExchangeClass, TurnResult};
+    use std::net::SocketAddr;
+
+    let responder = spawn_bounded_responder(vec![vec![Step::PositiveA {
+        ttl: 60,
+        octets: [8, 8, 8, 8],
+    }]]);
+    let mut storage = booted(1, 0);
+    publish_a(&mut storage.cache, 0, 1000, 120);
+    let peer = SocketAddr::from(([127, 0, 0, 1], responder.port()));
+    let resolvers = *storage.config.resolver_set();
+    storage
+        .dns_mut()
+        .begin_window(peer, resolvers, 1000, Duration::from_secs(30))
+        .expect("begin window");
+    let origin = storage.dns().window_start();
+    storage.mount_clock(origin, 1000);
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::A, 900, FailureReason::Timeout)
+        .expect("open A");
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::Aaaa, 950, FailureReason::Timeout)
+        .expect("open AAAA");
+    storage.report_incident_if_due(Instant::now());
+    let (mut reader, _writer) = install_log_sink(&mut storage);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    storage
+        .start_dns_exchange(0, Family::A, deadline, ExchangeClass::Serving)
+        .expect("start serving exchange");
+    let (result, clear) = drive_active_exchange(&mut storage, deadline);
+    assert!(matches!(result, Some(TurnResult::Published(_))));
+    assert!(
+        clear.is_none(),
+        "an ordinary family recovery while AAAA stays in incident is not an ordinal clear"
+    );
+    assert!(matches!(
+        storage.schedules().incident(0, Family::A),
+        Some(TypeIncident::Closed)
+    ));
+    assert!(matches!(
+        storage.schedules().incident(0, Family::Aaaa),
+        Some(TypeIncident::Open { .. })
+    ));
+    assert!(storage.schedules().ordinal_in_incident(0));
+    storage.report_incident_if_due(Instant::now());
+    let text = drain_log_text(&mut storage, &mut reader);
+    assert_eq!(summary_lines(&text).len(), 0, "{text}");
+    let closed = storage
+        .incident_report
+        .close_window(0, 1000)
+        .expect("window remains open");
+    assert_eq!(closed.window_start, 900);
+    responder.finish().expect("join responder");
+}
+
+#[test]
+fn nxdomain_recovery_clears_both_families_and_emits_exactly_one_info() {
+    use crate::dns::transport::tests::{Step, spawn_bounded_responder};
+    use crate::dns::transport::{ExchangeClass, PublishedKind, TurnResult};
+    use std::net::SocketAddr;
+
+    let responder = spawn_bounded_responder(vec![vec![Step::NxdomainWithSoa { ttl: 60, min: 60 }]]);
+    let mut storage = booted(1, 0);
+    publish_a(&mut storage.cache, 0, 1000, 120);
+    let peer = SocketAddr::from(([127, 0, 0, 1], responder.port()));
+    let resolvers = *storage.config.resolver_set();
+    storage
+        .dns_mut()
+        .begin_window(peer, resolvers, 1000, Duration::from_secs(30))
+        .expect("begin window");
+    let origin = storage.dns().window_start();
+    storage.mount_clock(origin, 1000);
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::A, 900, FailureReason::Timeout)
+        .expect("open A");
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::Aaaa, 950, FailureReason::Timeout)
+        .expect("open AAAA");
+    storage.report_incident_if_due(Instant::now());
+    let (mut reader, _writer) = install_log_sink(&mut storage);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    storage
+        .start_dns_exchange(0, Family::A, deadline, ExchangeClass::Serving)
+        .expect("start serving exchange");
+    let (result, clear) = drive_active_exchange(&mut storage, deadline);
+    assert!(matches!(
+        result,
+        Some(TurnResult::Published(PublishedKind::Negative))
+    ));
+    let clear = clear.expect("NXDOMAIN clears both families");
+    assert_eq!((clear.ordinal, clear.secs), (0, 1000));
+    assert!(!storage.schedules().ordinal_in_incident(0));
+    storage.report_incident_if_due_inner(Instant::now(), Some(clear));
+    let text = drain_log_text(&mut storage, &mut reader);
+    let summaries = summary_lines(&text);
+    assert_eq!(summaries.len(), 1, "{text}");
+    assert!(
+        summaries[0].starts_with("level=info ")
+            && summaries[0].contains("window_start=900")
+            && summaries[0].contains("window_end=1000")
+            && summaries[0].contains("duration=100"),
+        "{text}"
+    );
+    responder.finish().expect("join responder");
+}
+
+#[test]
+fn mixed_recovery_and_refailure_closes_once_and_reopens_at_new_epoch() {
+    use crate::dns::schedule::IncidentTransition;
+
+    let (mut storage, origin) = open_sustained_window_at_3607();
+    let (mut reader, _writer) = install_log_sink(&mut storage);
+    assert_eq!(
+        storage.schedules_mut().reset_negative_streak(0),
+        IncidentTransition::Closed
+    );
+    storage.report_incident_if_due_inner(
+        origin + Duration::from_secs(7220),
+        Some(IncidentClear {
+            ordinal: 0,
+            secs: 7212,
+        }),
+    );
+    let first = drain_log_text(&mut storage, &mut reader);
+    assert_eq!(summary_lines(&first).len(), 2, "{first}");
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::A, 7300, FailureReason::Timeout)
+        .expect("re-failure opens a new incident");
+    storage.report_incident_if_due(origin + Duration::from_secs(7301));
+    let second = drain_log_text(&mut storage, &mut reader);
+    assert_eq!(
+        summary_lines(&second).len(),
+        0,
+        "the re-failure turn must not emit a second final summary: {second}"
+    );
+    assert!(storage.incident_report.take_pending_summary(0).is_none());
+    let reopened = storage
+        .incident_report
+        .close_window(0, 7302)
+        .expect("the new incident re-opens its window");
+    assert_eq!(
+        (reopened.window_start, reopened.window_end),
+        (7300, 7302),
+        "the reopened window starts at the new causal opening epoch"
+    );
+}
+
+#[test]
+fn startup_class_publication_harvests_no_causal_clear() {
+    use crate::dns::transport::tests::{Step, spawn_bounded_responder};
+    use crate::dns::transport::{ExchangeClass, TurnResult};
+    use std::net::SocketAddr;
+
+    let responder = spawn_bounded_responder(vec![vec![Step::PositiveA {
+        ttl: 60,
+        octets: [8, 8, 8, 8],
+    }]]);
+    let mut storage = booted(1, 0);
+    publish_a(&mut storage.cache, 0, 1000, 120);
+    let peer = SocketAddr::from(([127, 0, 0, 1], responder.port()));
+    let resolvers = *storage.config.resolver_set();
+    storage
+        .dns_mut()
+        .begin_window(peer, resolvers, 1000, Duration::from_secs(30))
+        .expect("begin window");
+    let origin = storage.dns().window_start();
+    storage.mount_clock(origin, 1000);
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::A, 900, FailureReason::Timeout)
+        .expect("open exchange incident");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    storage
+        .start_dns_exchange(0, Family::A, deadline, ExchangeClass::Startup)
+        .expect("start startup-class exchange");
+    let (result, clear) = drive_active_exchange(&mut storage, deadline);
+    assert!(matches!(result, Some(TurnResult::Published(_))));
+    assert!(
+        clear.is_none(),
+        "a startup-class exchange never fires the AfterCommit observer, so no clear is harvested"
+    );
+    assert!(
+        !storage.schedules().ordinal_in_incident(0),
+        "the startup-class publication still clears the schedule incident"
+    );
+    responder.finish().expect("join responder");
+}
+
+#[test]
+fn startup_inherited_incident_recovers_on_first_serving_publication_with_one_info() {
+    use crate::dns::transport::tests::{Step, spawn_bounded_responder};
+    use crate::dns::transport::{ExchangeClass, StartupReport, TurnResult};
+    use std::net::SocketAddr;
+
+    let config = config_with_allowance(1, 0).with_kernel_assigned_test_listener();
+    let mut storage = ServeStorage::boot(&config).expect("boot storage");
+    let (mut reader, _writer) = install_log_sink(&mut storage);
+    let responder = spawn_bounded_responder(vec![vec![Step::PositiveA {
+        ttl: 60,
+        octets: [8, 8, 8, 8],
+    }]]);
+    let peer = SocketAddr::from(([127, 0, 0, 1], responder.port()));
+    publish_a(&mut storage.cache, 0, 90, 120);
+    storage
+        .schedules_mut()
+        .note_exchange_failure(0, Family::A, 12, FailureReason::Timeout)
+        .expect("open inherited startup incident");
+    storage
+        .dns_mut()
+        .begin_window(peer, *config.resolver_set(), 90, Duration::from_secs(30))
+        .expect("begin window");
+    let outcome = storage
+        .settle_startup(90, StartupReport::default(), 0, false)
+        .expect("settle startup");
+    assert!(
+        outcome.into_listener().is_some(),
+        "serving handoff binds the listener"
+    );
+    let startup_text = drain_log_text(&mut storage, &mut reader);
+    assert_eq!(
+        summary_lines(&startup_text).len(),
+        0,
+        "startup handoff emits no incident summary before serving recovery: {startup_text}"
+    );
+    assert!(storage.incident_report.take_pending_summary(0).is_none());
+    assert!(
+        storage
+            .dns_mut()
+            .rewind_clock_for_test(Duration::from_secs(10))
+    );
+    let origin = storage.dns().window_start();
+    storage.mount_clock(origin, 90);
+    assert_eq!(storage.cache_secs(Instant::now()), 100);
+    assert_eq!(storage.dns().now_u64(), 100);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    storage
+        .start_dns_exchange(0, Family::A, deadline, ExchangeClass::Serving)
+        .expect("start first serving publication");
+    let (result, clear) = drive_active_exchange(&mut storage, deadline);
+    assert!(matches!(result, Some(TurnResult::Published(_))));
+    let clear = clear.expect("serving publication harvests the inherited clear");
+    assert_eq!((clear.ordinal, clear.secs), (0, 100));
+    storage.report_incident_if_due_inner(Instant::now(), Some(clear));
+    let text = drain_log_text(&mut storage, &mut reader);
+    let summaries = summary_lines(&text);
+    assert_eq!(summaries.len(), 1, "{text}");
+    assert!(
+        summaries[0].starts_with("level=info ")
+            && summaries[0].contains("window_start=90")
+            && summaries[0].contains("window_end=100")
+            && summaries[0].contains("duration=10"),
+        "{text}"
+    );
+    responder.finish().expect("join responder");
+}
+
+#[test]
+fn polling_backstop_without_clear_closes_with_rotate_first_partition() {
+    use crate::dns::schedule::IncidentTransition;
+
+    for obs in [7208u64, 7209, 7220] {
+        let (mut storage, origin) = open_sustained_window_at_3607();
+        let (mut reader, _writer) = install_log_sink(&mut storage);
+        assert_eq!(
+            storage.schedules_mut().reset_negative_streak(0),
+            IncidentTransition::Closed
+        );
+        storage.report_incident_if_due(origin + Duration::from_secs(obs));
+        let text = drain_log_text(&mut storage, &mut reader);
+        let summaries = summary_lines(&text);
+        assert_eq!(summaries.len(), 2, "obs={obs}: {text}");
+        assert!(
+            summaries[0].starts_with("level=error ")
+                && summaries[0].contains("window_start=3607")
+                && summaries[0].contains("window_end=7207")
+                && summaries[0].contains("duration=3600"),
+            "obs={obs}: {text}"
+        );
+        let remainder = obs - 7207;
+        assert!(
+            summaries[1].starts_with("level=info ")
+                && summaries[1].contains("window_start=7207")
+                && summaries[1].contains(&format!("window_end={obs}"))
+                && summaries[1].contains(&format!("duration={remainder}")),
+            "obs={obs}: {text}"
+        );
+    }
+}
+
+#[test]
+fn real_publication_harvests_one_clear_with_after_commit_secs_and_sustained_recovery_emits_one_info()
+ {
+    use crate::dns::transport::tests::{Step, spawn_bounded_responder};
+    use crate::dns::transport::{ExchangeClass, TurnResult};
+    use std::net::SocketAddr;
+
+    let responder = spawn_bounded_responder(vec![vec![Step::PositiveA {
+        ttl: 60,
+        octets: [8, 8, 8, 8],
+    }]]);
+    let mut storage = booted(1, 0);
+    publish_a(&mut storage.cache, 0, 3608, 120);
+    let peer = SocketAddr::from(([127, 0, 0, 1], responder.port()));
+    let resolvers = *storage.config.resolver_set();
+    storage
+        .dns_mut()
+        .begin_window(peer, resolvers, 3608, Duration::from_secs(30))
+        .expect("begin window");
+    let origin = storage.dns().window_start();
+    storage.mount_clock(origin, 3608);
+    seed_sustained_negative_incident(&mut storage, 3607);
+    storage.report_incident_if_due(Instant::now());
+    let (mut reader, _writer) = install_log_sink(&mut storage);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    storage
+        .start_dns_exchange(0, Family::A, deadline, ExchangeClass::Serving)
+        .expect("start serving exchange");
+    let (result, clear) = drive_active_exchange(&mut storage, deadline);
+    assert!(matches!(result, Some(TurnResult::Published(_))));
+    let clear = clear.expect("positive clears the sustained-only incident");
+    assert_eq!(
+        (clear.ordinal, clear.secs),
+        (0, 3608),
+        "clear.secs equals the AfterCommit context.now publication second"
+    );
+    assert_eq!(storage.dns().now_u64(), 3608);
+    assert!(!storage.schedules().ordinal_in_incident(0));
+    storage.report_incident_if_due_inner(Instant::now(), Some(clear));
+    let text = drain_log_text(&mut storage, &mut reader);
+    let summaries = summary_lines(&text);
+    assert_eq!(summaries.len(), 1, "{text}");
+    assert!(
+        summaries[0].starts_with("level=info ")
+            && summaries[0].contains("window_start=3607")
+            && summaries[0].contains("window_end=3608")
+            && summaries[0].contains("duration=1"),
+        "{text}"
+    );
+    let (next_result, next_clear) = storage.advance_dns_serving().expect("idle advance");
+    assert!(next_result.is_none());
+    assert!(
+        next_clear.is_none(),
+        "at most one clear surfaces per turn; the next advance surfaces none"
+    );
+    responder.finish().expect("join responder");
+}

@@ -292,7 +292,12 @@ fn exchange_failed_body() {
         .start_dns_exchange(0, Family::A, exchange_deadline, ExchangeClass::Serving)
         .expect("start exchange");
 
-    runtime.cooperative_dns_turn().expect("cooperative turn");
+    assert!(
+        runtime
+            .cooperative_dns_turn()
+            .expect("cooperative turn")
+            .is_none()
+    );
 
     let record = runtime
         .serving
@@ -2168,7 +2173,12 @@ fn probe_exchange_failed_reports_per_event_resolver_body() {
         Family::A,
         Instant::now() - Duration::from_secs(1),
     );
-    runtime.cooperative_dns_turn().expect("serving turn");
+    assert!(
+        runtime
+            .cooperative_dns_turn()
+            .expect("serving turn")
+            .is_none()
+    );
 
     let (dead, dead_addr) = held_loopback_peer();
     drop(dead);

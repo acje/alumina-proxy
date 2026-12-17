@@ -168,7 +168,8 @@ impl ServingLoop {
         let Some((ordinal, ex_family)) = self.storage.dns().active_identity() else {
             return Ok(());
         };
-        match self.storage.advance_dns()? {
+        let (result, _clear) = self.storage.advance_dns()?;
+        match result {
             None | Some(TurnResult::Pending | TurnResult::Superseded) => {}
             Some(TurnResult::Published(kind)) => ledger.mark_published(ordinal, ex_family, kind),
             Some(TurnResult::Failed(reason)) => {
