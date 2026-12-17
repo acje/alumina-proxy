@@ -2533,7 +2533,7 @@ fn retire_never_runs_for_probe_class() {
 }
 
 #[test]
-fn half_closed_reused_connection_times_out() {
+fn half_closed_reused_connection_counts_failure_promptly() {
     let responder = spawn_scripted_responder(
         GOOD_CERT,
         GOOD_KEY,
@@ -2554,6 +2554,7 @@ fn half_closed_reused_connection_times_out() {
 
     let deadline = Instant::now() + Duration::from_millis(300);
     dot.start_family_a(fqdn, 1, deadline);
+    let started = Instant::now();
     let mut budgets = Vec::new();
     let second = drive_to_terminal_observed(
         &mut dot.transport,
@@ -2565,8 +2566,12 @@ fn half_closed_reused_connection_times_out() {
         |transport| budgets.push(transport.exchange_deadline()),
     );
     assert!(
-        matches!(second, TurnResult::Failed(_)),
-        "an ended TLS session over a live TCP stream must conclude as a counted failure, never publish, got {second:?}"
+        matches!(second, TurnResult::Failed(FailureReason::Receive)),
+        "a reused TLS session whose peer already half-closed must conclude as a counted receive failure, never publish or wait out the deadline, got {second:?}"
+    );
+    assert!(
+        started.elapsed() < PROMPT_CONCLUSION,
+        "the reused session's counted failure must conclude promptly, not at the original deadline"
     );
     assert!(
         !budgets.is_empty() && budgets.iter().all(|budget| *budget == Some(deadline)),
