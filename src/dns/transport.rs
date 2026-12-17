@@ -9,8 +9,9 @@
 //! exchange counts as failed. Startup readiness evaluation from the published
 //! cache remains a caller concern.
 //!
-//! Cooperative turns never wait: [`StartupDns::advance_exchange`] performs at
-//! most one nonblocking I/O attempt and returns [`TurnResult::Pending`] when
+//! Cooperative turns never wait: [`StartupDns::advance_exchange`] performs one
+//! bounded nonblocking step (at most [`TLS_SEND_TRIES`] / [`RECV_READ_TRIES`]
+//! socket attempts) and returns [`TurnResult::Pending`] when
 //! more readiness is needed; the single process owner owns the wait.
 //! [`StartupDns::exchange_deadline`] and [`StartupDns::wait_dns_readiness`]
 //! export the deadline and a wakeup the owner folds into its one combined
@@ -3332,8 +3333,9 @@ impl StartupDns {
     }
 
     /// Advances the in-progress cooperative exchange by one turn. A turn never
-    /// waits: it performs at most one nonblocking I/O attempt and at most one
-    /// stage transition, re-checks the absolute exchange deadline, and
+    /// waits: it performs one bounded nonblocking step (at most
+    /// [`TLS_SEND_TRIES`] / [`RECV_READ_TRIES`] socket attempts) and at most
+    /// one stage transition, re-checks the absolute exchange deadline, and
     /// otherwise returns [`TurnResult::Pending`] so the single owner keeps
     /// control of all waiting (§Architecture).
     ///
